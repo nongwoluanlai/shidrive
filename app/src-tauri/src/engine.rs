@@ -35,6 +35,8 @@ pub struct Engine {
     controls: Mutex<HashMap<String, Arc<RunControl>>>,
     /// workflow_id -> run_id currently executing
     active: Mutex<HashMap<String, String>>,
+    /// run_id -> (pending log text, last db flush time) — 批量落盘避免每行 O(N²) 写库与 fsync
+    log_bufs: Mutex<HashMap<String, (String, std::time::Instant)>>,
 }
 
 /// Validated execution graph.
@@ -95,7 +97,14 @@ fn effective_edges(w: &Workflow) -> (Vec<(usize, usize)>, bool) {
 impl Engine {
     pub fn new(app: AppHandle, db: Arc<Db>, agents: Arc<AgentManager>) -> Self {
         let _ = db.fail_stale_runs();
-        Self { app, db, agents, controls: Mutex::new(HashMap::new()), active: Mutex::new(HashMap::new()) }
+        Self {
+            app,
+            db,
+            agents,
+            controls: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashMap::new()),
+            log_bufs: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -216,7 +225,29 @@ impl Engine {
     }
 
     pub fn run_now(self: &Arc<Self>, workflow_id: &str) -> Result<String, String> {
-        let w = self.db.get_workflow(workflow_id)?.ok_or("工作流不存在")?;
+        self.run_now_with_env(workflow_id, None)
+    }
+
+    pub fn run_now_with_env(
+        self: &Arc<Self>,
+        workflow_id: &str,
+        env_overrides: Option<BTreeMap<String, String>>,
+    ) -> Result<String, String> {
+        let mut w = self.db.get_workflow(workflow_id)?.ok_or("工作流不存在")?;
+        if let Some(overrides) = env_overrides {
+            for (k, v) in &overrides {
+                w.env.insert(k.clone(), v.clone());
+            }
+            for step in &mut w.steps {
+                if let WorkflowStep::EnvSet { vars, .. } = step {
+                    for (k, v) in &overrides {
+                        if vars.contains_key(k) {
+                            vars.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
         self.spawn_run(&w, "manual").ok_or_else(|| "该工作流正在运行".to_string())
     }
 
@@ -280,6 +311,7 @@ impl Engine {
                     "failed".to_string()
                 }
             };
+            eng.flush_run_log(&run_id2);
             let _ = eng.db.finish_run(&run_id2, &status);
             let _ = eng.app.emit(EVT_WF_STATUS, json!({ "runId": run_id2, "workflowId": wf.id, "status": status }));
             eng.controls.lock().unwrap_or_else(|p| p.into_inner()).remove(&run_id2);
@@ -354,7 +386,12 @@ impl Engine {
         }
         let graph = build_graph(n, &edges);
         let env: Arc<Mutex<BTreeMap<String, String>>> = Arc::new(Mutex::new({
-            let mut m = w.env.clone();
+            let empty = BTreeMap::new();
+            let mut m: BTreeMap<String, String> = w
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), substitute(v, &empty)))
+                .collect();
             m.entry("__root__".to_string()).or_insert_with(|| project_root.clone());
             m.entry("__app__".to_string()).or_insert_with(|| {
                 std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
@@ -400,7 +437,10 @@ impl Engine {
             }
             if !stopped && failed_at.is_none() {
                 for &t in &graph.outs[idx] {
-                    indeg[t] -= 1;
+                    if finished[t] || w.steps[t].is_start() {
+                        continue;
+                    }
+                    indeg[t] = indeg[t].saturating_sub(1);
                     if indeg[t] == 0 {
                         futures.push(Box::pin(self.run_node(run_id, ctrl.clone(), env.clone(), w, t)));
                     }
@@ -453,14 +493,24 @@ impl Engine {
                 let command = substitute(command, &snap);
                 let cwd = substitute(cwd, &snap);
                 let python_path = if shell == "python" {
-                    Some(
-                        self.db
-                            .get_setting("tools.python")
-                            .ok()
-                            .flatten()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| self.agents.setup_status().python_path),
-                    )
+                    let configured = self
+                        .db
+                        .get_setting("tools.python")
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.is_empty());
+                    match configured {
+                        Some(p) => Some(p),
+                        None => {
+                            let tools = self.agents.tools.clone();
+                            let found = tokio::task::spawn_blocking(move || {
+                                tools.python_exe().to_string_lossy().to_string()
+                            })
+                            .await
+                            .unwrap_or_default();
+                            Some(found)
+                        }
+                    }
                 } else {
                     None
                 };
@@ -553,7 +603,25 @@ impl Engine {
 
         self.log(run_id, &format!("$ [{shell_kind}] {command}   （目录：{dir}）"));
         let mut cmd = shell_command(shell_kind, command, python_path);
-        cmd.current_dir(&dir).envs(env);
+        // 过滤非法环境变量名并限制注入总字节数（避免超过 Windows 32KB 环境块上限导致 spawn 失败；
+        // 超大节点输出仍可通过 {{env.*}} 模板引用）
+        let mut safe_env: Vec<(&str, &str)> = Vec::new();
+        let mut budget = 16 * 1024usize;
+        for (k, v) in env {
+            if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+                continue;
+            }
+            if v.len() > 4096 && (k.ends_with("_stdout") || k.ends_with("_stderr") || k.ends_with("_reply")) {
+                continue;
+            }
+            let cost = k.len() + v.len() + 2;
+            if cost > budget {
+                continue;
+            }
+            budget -= cost;
+            safe_env.push((k.as_str(), v.as_str()));
+        }
+        cmd.current_dir(&dir).envs(safe_env);
         execute_shell(cmd, ctrl, timeout_sec, |line| self.log(run_id, line)).await
     }
 
@@ -677,8 +745,34 @@ impl Engine {
     fn log(&self, run_id: &str, line: &str) {
         let ts = Local::now().format("%H:%M:%S");
         let full = format!("[{ts}] {line}");
-        let _ = self.db.append_run_log(run_id, &full);
         let _ = self.app.emit(EVT_WF_LOG, json!({ "runId": run_id, "line": full }));
+        let flush_chunk = {
+            let mut map = self.log_bufs.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .entry(run_id.to_string())
+                .or_insert_with(|| (String::new(), std::time::Instant::now()));
+            entry.0.push_str(&full);
+            entry.0.push('\n');
+            if entry.0.len() >= 8192 || entry.1.elapsed() >= Duration::from_millis(250) {
+                entry.1 = std::time::Instant::now();
+                Some(std::mem::take(&mut entry.0))
+            } else {
+                None
+            }
+        };
+        if let Some(chunk) = flush_chunk {
+            let _ = self.db.append_run_log_chunk(run_id, &chunk);
+        }
+    }
+
+    fn flush_run_log(&self, run_id: &str) {
+        let pending = {
+            let mut map = self.log_bufs.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(run_id).map(|(buf, _)| buf).unwrap_or_default()
+        };
+        if !pending.is_empty() {
+            let _ = self.db.append_run_log_chunk(run_id, &pending);
+        }
     }
 }
 
@@ -939,44 +1033,59 @@ fn truncate_env(s: &str) -> String {
 }
 
 /// Replace `{{env.NAME}}` (alias `{{var.NAME}}`, which the editor hints use) and `{{date:FORMAT}}` templates.
+/// Single-pass scan so expanded values are never re-expanded into other variables.
 fn substitute(text: &str, env: &BTreeMap<String, String>) -> String {
-    let mut out = text.to_string();
-    for _ in 0..5 {
-        let Some(start) = out.find("{{date:") else { break };
-        // end_rel is relative to `start`; the closing braces start at start+end_rel
-        let Some(end_rel) = out[start..].find("}}") else { break };
-        // "{{date:" is 7 chars and "}}" is 2 — anything shorter has no format left
-        if end_rel < 9 {
-            break;
-        }
-        let fmt = &out[start + 7..start + end_rel];
-        // 非法格式（如 {{date:%Q}}）时 chrono 的 to_string() 会 panic，进而中断整个运行；
-        // 用 write! 捕获格式错误，保留原模板文本。
-        let mut rendered = String::new();
-        {
-            use std::fmt::Write as _;
-            if write!(rendered, "{}", chrono::Local::now().format(fmt)).is_err() {
-                break;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut now_cache: Option<chrono::DateTime<chrono::Local>> = None;
+    while let Some(pos) = rest.find("{{") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[pos..]);
+            return out;
+        };
+        let expr = &after[..end];
+        if let Some(fmt) = expr.strip_prefix("date:") {
+            if !fmt.is_empty() {
+                let now = *now_cache.get_or_insert_with(chrono::Local::now);
+                let mut rendered = String::new();
+                use std::fmt::Write as _;
+                if write!(rendered, "{}", now.format(fmt)).is_ok() {
+                    out.push_str(&rendered);
+                } else {
+                    out.push_str(&rest[pos..pos + 2 + end + 2]);
+                }
+            } else {
+                out.push_str(&rest[pos..pos + 2 + end + 2]);
             }
-        }
-        out.replace_range(start..start + end_rel + 2, &rendered);
-    }
-    for (k, v) in env {
-        for prefix in ["env", "var"] {
-            let needle = format!("{{{{{prefix}.{k}}}}}");
-            if out.contains(&needle) {
-                out = out.replace(&needle, v);
+        } else if let Some(key) = expr.strip_prefix("env.").or_else(|| expr.strip_prefix("var.")) {
+            if let Some(val) = env.get(key) {
+                out.push_str(val);
+            } else {
+                out.push_str(&rest[pos..pos + 2 + end + 2]);
             }
+        } else {
+            out.push_str(&rest[pos..pos + 2 + end + 2]);
         }
+        rest = &after[end + 2..];
     }
+    out.push_str(rest);
     out
 }
 
 fn kill_tree(pid: u32) {
-    let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .creation_flags_cfg()
-        .output();
+    #[cfg(windows)]
+    {
+        crate::child_job::kill_process_tree(pid);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .creation_flags_cfg()
+            .output();
+    }
 }
 
 #[cfg(windows)]

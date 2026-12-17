@@ -116,6 +116,8 @@ pub struct AssistantConfig {
     pub pet_mode: bool,
     /// 模型支持读图：截图 / 图片按 OpenAI image_url（base64）发给模型
     pub vision: bool,
+    /// 隐藏皮肤人物立绘（保留皮肤背景与配色，全局助手退回角落快捷按钮）
+    pub hide_skin_character: bool,
 }
 
 impl Default for AssistantConfig {
@@ -145,6 +147,7 @@ impl Default for AssistantConfig {
             desktop_hide: true,
             pet_mode: true,
             vision: true,
+            hide_skin_character: false,
         }
     }
 }
@@ -1232,10 +1235,11 @@ fn api_chat(ctx: &ApiCtx, mut messages: Vec<Value>, mut tools: Option<Value>, ta
         };
         round += 1;
         if tools.is_some() && calls.is_empty() {
-            let junk = content[start..].trim();
-            if native_retry < 2 && looks_like_native_tool_text(junk) {
+            let junk = content[start..].trim().to_string();
+            if native_retry < 2 && looks_like_native_tool_text(&junk) {
                 native_retry += 1;
                 log::warn!("[assistant] 模型把工具调用写成了正文文本（第 {native_retry} 次），要求重试");
+                content.truncate(start);
                 messages.push(json!({ "role": "assistant", "content": junk }));
                 messages.push(json!({ "role": "user", "content":
                     "[系统提示] 你刚才把工具调用当作正文文本输出了（DSML/尖括号标记），它不会被执行。请直接使用标准的工具调用（function calling / tool_calls）重新发起刚才想做的那个调用，参数用合法 JSON；不要道歉、不要解释，直接重新调用。" }));

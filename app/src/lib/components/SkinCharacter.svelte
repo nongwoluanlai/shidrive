@@ -1,10 +1,12 @@
 <script lang="ts">
   import { app } from "../state.svelte";
-  import { dynamicSkin } from "../skins.svelte";
+  import { dynamicSkin, skinCharUi, toggleCharSide } from "../skins.svelte";
   import { effectiveMotion, skinMotion } from "../skin-fx/motion.svelte";
   import { emitSkinEvent, onSkinEvent } from "../skin-fx/bus";
   import { INTERACTIVE, SceneRenderer } from "../skin-fx/scene";
-  import { see, seeMask, inSeeThrough, watchSeeThrough } from "../skin-fx/seethrough.svelte";
+  import { see, seeMask, inSeeThrough, watchSeeThrough, measureSeeThrough } from "../skin-fx/seethrough.svelte";
+  import { enabled as gaEnabled, ga } from "../assistant/store.svelte";
+  import { t } from "../i18n";
 
   // 动态看板：皮肤声明了 scene 时用 WebGL 渲染分层人物（待机动画 + 事件表情）；
   // 动效关闭、WebGL 不可用或渲染失败时回退为静态图，界面其余部分不受影响。
@@ -14,7 +16,8 @@
   let renderer: SceneRenderer | null = null;
 
   const level = $derived(skinMotion.level === "full" && skinMotion.reduced ? "lite" : skinMotion.level);
-  const live = $derived(!!dynamicSkin.scene && !!dynamicSkin.urls && level !== "off" && failedId !== dynamicSkin.id);
+  const visible = $derived(!!app.skin && !skinCharUi.hidden);
+  const live = $derived(visible && !!dynamicSkin.scene && !!dynamicSkin.urls && level !== "off" && failedId !== dynamicSkin.id);
 
   const loadImage = (src: string) => new Promise<HTMLImageElement>((resolve, reject) => {
     const img = new Image();
@@ -32,7 +35,7 @@
     Promise.all([loadImage(urls.body), loadImage(urls.mask), Promise.all(urls.layers.map(loadImage))])
       .then(([body, mask, layers]) => {
         if (cancelled) return;
-        renderer = new SceneRenderer(el, spec, { body, mask, layers }, effectiveMotion, fail);
+        renderer = new SceneRenderer(el, spec, { body, mask, layers }, effectiveMotion, fail, skinCharUi.side);
         const r = renderer;
         unsubscribe = onSkinEvent((event) => r.trigger(event));
         r.trigger("skin.enter");
@@ -46,13 +49,37 @@
     };
   });
 
-  // 动效档位变化时补画一帧（按需渲染模式下画面否则会停在旧形变上）
+  // 动效档位 / 左右侧变化时同步渲染器并重测聊天区透明遮罩
   $effect(() => { void level; renderer?.invalidate(); });
+  $effect(() => {
+    const side = skinCharUi.side;
+    renderer?.setSide(side);
+    requestAnimationFrame(() => measureSeeThrough());
+  });
+
+  // 未启用全局助手（或未展开助手控制台）时，点击皮肤人物后短暂显示轻量左右切换箭头
+  let quickMove = $state(false);
+  let quickTimer: ReturnType<typeof setTimeout> | null = null;
+  function showQuickMove() {
+    quickMove = true;
+    if (quickTimer) clearTimeout(quickTimer);
+    quickTimer = setTimeout(() => { quickMove = false; quickTimer = null; }, 5000);
+  }
+  $effect(() => {
+    if (!visible) { quickMove = false; return; }
+    const off = onSkinEvent((ev) => {
+      if (ev === "character.click") showQuickMove();
+    });
+    return () => {
+      off();
+      if (quickTimer) { clearTimeout(quickTimer); quickTimer = null; }
+    };
+  });
 
   // ---------- 聊天输入框聚焦时：与聊天区重叠的部分变透明 ----------
   let stageEl = $state<HTMLDivElement | null>(null);
   $effect(() => {
-    if (!app.skin) return;
+    if (!visible) return;
     return watchSeeThrough();
   });
   const maskStyle = $derived.by(() => {
@@ -100,12 +127,13 @@
     const r = t.el.getBoundingClientRect();
     const k = Math.min(r.width / alpha.iw, r.height / alpha.ih);
     const w = alpha.iw * k, h = alpha.ih * k;
-    const px = (x - r.left) / w, py = (y - (r.bottom - h)) / h;
+    const left = skinCharUi.side === "right" ? r.right - w : r.left;
+    const px = (x - left) / w, py = (y - (r.bottom - h)) / h;
     if (px < 0 || py < 0 || px >= 1 || py >= 1) return false;
     return alpha.a[Math.floor(py * alpha.h) * alpha.w + Math.floor(px * alpha.w)] > 96;
   }
   $effect(() => {
-    if (!app.skin || live) return;
+    if (!visible || live) return;
     const t = setTimeout(() => { const st = staticTarget(); if (st) loadAlpha(st.src); }, 300);
     const onDown = (e: PointerEvent) => {
       if (e.button !== 0 || (e.target instanceof Element && e.target.closest(INTERACTIVE))) return;
@@ -117,8 +145,15 @@
   });
 </script>
 
-{#if app.skin}
-  <div class="skin-character-stage" class:see-through={see.active && !!see.hole} aria-hidden="true" bind:this={stageEl} style={maskStyle}>
+{#if visible}
+  <div
+    class="skin-character-stage"
+    class:right={skinCharUi.side === "right"}
+    class:see-through={see.active && !!see.hole}
+    aria-hidden="true"
+    bind:this={stageEl}
+    style={maskStyle}
+  >
     {#if live}
       <canvas class="skin-scene" bind:this={canvas}></canvas>
     {:else if dynamicSkin.scene && dynamicSkin.urls}
@@ -127,9 +162,43 @@
       <div class="skin-character" role="presentation"></div>
     {/if}
   </div>
+  {#if quickMove && (!gaEnabled() || !ga.composer)}
+    <button
+      type="button"
+      class="skin-char-move"
+      class:right={skinCharUi.side === "right"}
+      title={skinCharUi.side === "left" ? t("移到右下角") : t("移到左下角")}
+      aria-label={skinCharUi.side === "left" ? t("移到右下角") : t("移到左下角")}
+      onclick={() => { toggleCharSide(); showQuickMove(); }}
+    >
+      {skinCharUi.side === "left" ? "→" : "←"}
+    </button>
+  {/if}
 {/if}
 
 <style>
   .skin-scene { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   .skin-scene-static { position: absolute; left: 6px; bottom: 0; max-width: 95%; height: 98%; object-fit: contain; object-position: left bottom; filter: drop-shadow(3px 2px 7px #0006); }
+  .skin-character-stage.right .skin-scene-static { left: auto; right: 6px; object-position: right bottom; }
+  .skin-char-move {
+    position: fixed;
+    left: 14px;
+    bottom: 14px;
+    z-index: 315;
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
+    color: var(--text);
+    box-shadow: var(--shadow);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    transition: transform .15s, border-color .15s, background .15s;
+  }
+  .skin-char-move.right { left: auto; right: 14px; }
+  .skin-char-move:hover { border-color: var(--accent); background: var(--bg-elev2); transform: scale(1.06); }
 </style>

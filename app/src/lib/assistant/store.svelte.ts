@@ -2,7 +2,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../ipc";
 import { app, currentContext, currentProject, NO_PROJECT_ID, refreshWorkflows, toast } from "../state.svelte";
-import { skinAssistant } from "../skins.svelte";
+import { skinAssistant, setCharHidden } from "../skins.svelte";
 import { emitSkinEvent } from "../skin-fx/bus";
 import { skinPersona, toWire, type ResolvedPersona } from "./personas";
 import { t } from "../i18n";
@@ -320,6 +320,7 @@ function waitUntil(ok: () => boolean, ms: number): Promise<void> {
 export async function reload() {
   try {
     ga.view = await api.assistantConfigGet();
+    setCharHidden(!!ga.view.config.hide_skin_character);
     if (ga.view.config.enabled) ga.messages = await api.assistantMessages(200);
   } catch (e) {
     console.warn("[assistant]", e);
@@ -345,6 +346,7 @@ export function needsNewSession(view = ga.view): boolean {
 export function afterConfigSaved(view: AssistantConfigView) {
   const fresh = needsNewSession(view);
   ga.view = view;
+  setCharHidden(!!view.config.hide_skin_character);
   if (!view.config.enabled) {
     ga.composer = false;
     ga.panel = null;
@@ -454,8 +456,11 @@ export async function send(text: string, screen = false): Promise<AssistantTurnR
     ga.messages = [...ga.messages, pending];
     return api.assistantSend(body, toWire(persona(), app.locale), appState(), turnId, hint(), screen && pet.active && !!ga.view?.config.pet_mode);
   });
-  // 用库里的记录替换本地占位（拿到真实 id）
-  if (!ga.busy) ga.messages = await api.assistantMessages(200).catch(() => ga.messages);
+  // 用库里的记录替换本地占位（拿到真实 id）；await 后复查 ga.busy 避免覆盖下一轮刚发出的消息
+  if (!ga.busy) {
+    const fresh = await api.assistantMessages(200).catch(() => null);
+    if (fresh && !ga.busy) ga.messages = fresh;
+  }
   return r;
 }
 

@@ -167,6 +167,7 @@
     <p class="note">{t("一个独立于项目会话的长期助手：可闲聊、提问，会记住你的偏好。人设与说话风格跟随左下角的皮肤角色。点击人物打开输入框，双击 Ctrl 语音输入。")}</p>
 
     <label class="check"><input type="checkbox" bind:checked={draft.pet_mode} /> {t("桌宠模式：唤醒时使驾不在前台，就在屏幕右下角浮出人物交互，提问会附上当前屏幕截图（托盘菜单「桌宠助手」也可唤出）")}</label>
+    <label class="check"><input type="checkbox" bind:checked={draft.hide_skin_character} /> {t("隐藏皮肤人物显示（保留皮肤背景与配色，全局助手切换为角落快捷按钮，同样支持左右角切换）")}</label>
 
     <div class="sec">
       <h3>{t("大脑")}</h3>

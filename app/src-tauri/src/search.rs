@@ -543,6 +543,18 @@ fn visit_dir(
         if ft.is_symlink() {
             continue; // 不跟随符号链接 / junction，避免环与跑出项目
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if ft.is_dir()
+                && std::fs::symlink_metadata(e.path())
+                    .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+        }
         let name_os = e.file_name();
         let name = name_os.to_string_lossy();
         let is_dir = ft.is_dir();
@@ -810,20 +822,56 @@ fn search_in_bytes(data: &[u8], re: &BytesRegex, max: usize) -> (Vec<LineMatch>,
         let line = if line.ends_with(b"\r") { &line[..line.len() - 1] } else { line };
         let col = utf16_len(&data[ls..m.start()]);
         let len = utf16_len(&data[m.start()..me]).max(1);
-        // 预览：行太长时以匹配为中心截取
-        let text = String::from_utf8_lossy(line);
-        let chars: Vec<char> = text.chars().collect();
-        let col_chars = String::from_utf8_lossy(&data[ls..m.start()]).chars().count();
-        let (pv, pstart) = if chars.len() <= PREVIEW_CHARS {
-            let lead = chars.iter().take_while(|c| c.is_whitespace()).count().min(col_chars);
-            let pv: String = chars[lead..].iter().collect();
-            let pstart: usize = chars[lead..col_chars.min(chars.len())].iter().map(|c| c.len_utf16()).sum();
-            (pv, pstart)
+        // 预览：行太长时只截取匹配附近的有限字节窗口，避免压缩 JS/JSON 单行生成数百 MB Vec<char>
+        let match_rel = m.start() - ls;
+        let line_len = line.len();
+        let (pv, pstart) = if line_len <= PREVIEW_CHARS * 4 {
+            let text = String::from_utf8_lossy(line);
+            let chars: Vec<char> = text.chars().collect();
+            let col_chars = String::from_utf8_lossy(&line[..match_rel.min(line_len)]).chars().count();
+            if chars.len() <= PREVIEW_CHARS {
+                let lead = chars.iter().take_while(|c| c.is_whitespace()).count().min(col_chars);
+                let pv: String = chars[lead..].iter().collect();
+                let pstart: usize = chars[lead..col_chars.min(chars.len())].iter().map(|c| c.len_utf16()).sum();
+                (pv, pstart)
+            } else {
+                let from = col_chars.saturating_sub(60);
+                let to = (from + PREVIEW_CHARS).min(chars.len());
+                let pv: String = std::iter::once('…').chain(chars[from..to].iter().copied()).collect();
+                let pstart: usize = 1 + chars[from..col_chars.min(to)].iter().map(|c| c.len_utf16()).sum::<usize>();
+                (pv, pstart)
+            }
         } else {
-            let from = col_chars.saturating_sub(60);
-            let to = (from + PREVIEW_CHARS).min(chars.len());
-            let pv: String = std::iter::once('…').chain(chars[from..to].iter().copied()).collect();
-            let pstart: usize = 1 + chars[from..col_chars.min(to)].iter().map(|c| c.len_utf16()).sum::<usize>();
+            // 超长单行：按 UTF-8 字符边界仅截取匹配前 ~240 字节至后 ~720 字节的局部窗口
+            let mut ws = match_rel.saturating_sub(240);
+            while ws < match_rel && (line[ws] & 0xC0) == 0x80 {
+                ws += 1;
+            }
+            let mut we = (match_rel + PREVIEW_CHARS * 4).min(line_len);
+            while we < line_len && (line[we] & 0xC0) == 0x80 {
+                we += 1;
+            }
+            let prefix_chars: Vec<char> = String::from_utf8_lossy(&line[ws..match_rel.min(we)]).chars().collect();
+            let keep_before = prefix_chars.len().min(60);
+            let before_start = prefix_chars.len() - keep_before;
+            let after_chars: Vec<char> = String::from_utf8_lossy(&line[match_rel.min(we)..we])
+                .chars()
+                .take(PREVIEW_CHARS.saturating_sub(keep_before))
+                .collect();
+            let has_lead = ws > 0 || before_start > 0;
+            let mut pv = String::new();
+            let mut pstart = 0usize;
+            if has_lead {
+                pv.push('…');
+                pstart = 1;
+            }
+            for &ch in &prefix_chars[before_start..] {
+                pv.push(ch);
+                pstart += ch.len_utf16();
+            }
+            for ch in after_chars {
+                pv.push(ch);
+            }
             (pv, pstart)
         };
         let plen = len.min(pv.encode_utf16().count().saturating_sub(pstart));
@@ -1011,6 +1059,12 @@ pub fn dir_signatures(paths: &[String]) -> Vec<Option<String>> {
 mod tests {
     use super::*;
 
+    /// 搜索的取消用的是进程级「代数」计数器（GENERATION）：任何一次新搜索都会让同时进行的
+    /// 其它搜索判定为「已被取消」而提前返回。真实使用中界面一次只发一个搜索，没问题；
+    /// 但 cargo 默认并行跑测试，两个会搜索的测试重叠时其中一个会被截断（偶发失败）。
+    /// 这里用一把锁让会真正发起搜索的测试串行执行。
+    static SEARCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn ig(text: &str) -> IgnoreFile {
         IgnoreFile::parse(text, String::new(), None).unwrap()
     }
@@ -1116,6 +1170,7 @@ mod tests {
 
     #[test]
     fn underscore_queries() {
+        let _serial = SEARCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let base = std::env::temp_dir().join(format!("shidrive-search-underscore-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(base.join("src")).unwrap();
         std::fs::write(base.join(".gitignore"), "[._]*.s[a-v][a-z]\n*.swp\n").unwrap();
@@ -1152,6 +1207,7 @@ mod tests {
 
     #[test]
     fn streaming_and_binary_skip_and_small_dir_priority() {
+        let _serial = SEARCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let base = std::env::temp_dir().join(format!("shidrive-search-stream-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(base.join("src")).unwrap();
         std::fs::create_dir_all(base.join("dist")).unwrap();

@@ -250,6 +250,29 @@ pub async fn acp_pi_login(agents: AgentsState<'_>, cwd: Option<String>) -> Resul
     agents.open_pi_login(cwd).await
 }
 
+/// 下载并安装 yuaotian/antigravity-proxy CLI 代理包装器（agy-acp-proxy.exe + antigravity_proxy.dll）。
+#[tauri::command]
+pub async fn acp_antigravity_proxy_install(agents: AgentsState<'_>, db: DbState<'_>) -> Result<String, String> {
+    agents.disconnect("antigravity").await;
+    let manual = agents.override_for("antigravity").await;
+    let proxy = crate::agy_proxy::effective_antigravity_proxy(&db, &manual);
+    tauri::async_runtime::spawn_blocking(move || crate::agy_proxy::install_wrapper(proxy.as_deref()))
+        .await
+        .map_err(|e| format!("安装代理组件任务失败: {e}"))?
+}
+
+/// 在新的 CMD 窗口中启动 `agy login`（自动走配置的代理与 agy-acp-proxy 包装器）。
+#[tauri::command]
+pub async fn acp_antigravity_login(agents: AgentsState<'_>) -> Result<(), String> {
+    agents.open_antigravity_login().await
+}
+
+/// 查询 Antigravity 账号配额/额度（调用 `agy usage --json`，自动走代理）。
+#[tauri::command]
+pub async fn acp_antigravity_usage(agents: AgentsState<'_>) -> Result<Value, String> {
+    agents.antigravity_usage().await
+}
+
 #[tauri::command]
 pub async fn acp_deepseek_new(agents: AgentsState<'_>, context: Context) -> Result<String, String> {
     agents.create_fresh_deepseek_session(&context).await
@@ -282,6 +305,11 @@ pub async fn acp_prompt(
 #[tauri::command]
 pub async fn acp_cancel(agents: AgentsState<'_>, context_id: String, agent_type: String) -> Result<bool, String> {
     agents.cancel(&context_id, &agent_type).await
+}
+
+#[tauri::command]
+pub async fn acp_steer(agents: AgentsState<'_>, context_id: String, agent_type: String, text: String) -> Result<bool, String> {
+    agents.steer(&context_id, &agent_type, &text).await
 }
 
 #[tauri::command]
@@ -385,6 +413,13 @@ pub async fn fs_read(path: String) -> Result<(String, bool), String> {
 }
 
 #[tauri::command]
+pub async fn fs_read_image(path: String) -> Result<(String, String, u64), String> {
+    tokio::task::spawn_blocking(move || fsops::read_image(&path))
+        .await
+        .map_err(|e| format!("读取图片任务失败: {e}"))?
+}
+
+#[tauri::command]
 pub async fn fs_write(path: String, content: String) -> Result<(), String> {
     fsops::write_file(&path, &content)
 }
@@ -481,12 +516,13 @@ pub async fn workflow_create(
     steps: Vec<WorkflowStep>,
     env: Option<std::collections::BTreeMap<String, String>>,
     edges: Option<Vec<Edge>>,
+    ui_html: Option<String>,
 ) -> Result<Workflow, String> {
     if name.trim().is_empty() {
         return Err("工作流名称不能为空".into());
     }
-    // schedule validation (format, completeness, future occurrence) lives in Db::create_workflow
-    db.create_workflow(
+    // schedule validation (format, completeness, future occurrence) lives in Db::create_workflow_with_ui
+    db.create_workflow_with_ui(
         &project_id,
         name.trim(),
         &description,
@@ -496,6 +532,7 @@ pub async fn workflow_create(
         &steps,
         &env.unwrap_or_default(),
         &edges.unwrap_or_default(),
+        ui_html.as_deref().unwrap_or(""),
     )
     .map_err(err)
 }
@@ -518,8 +555,12 @@ pub async fn workflow_delete(db: DbState<'_>, id: String) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub async fn workflow_run(engine: EngineState<'_>, id: String) -> Result<(), String> {
-    engine.run_now(&id).map(|_| ())
+pub async fn workflow_run(
+    engine: EngineState<'_>,
+    id: String,
+    env_overrides: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<(), String> {
+    engine.run_now_with_env(&id, env_overrides).map(|_| ())
 }
 
 #[tauri::command]
@@ -554,7 +595,11 @@ pub async fn settings_set(app: tauri::AppHandle, db: DbState<'_>, key: String, v
 /// Agent 注册表与环境状态（设置页）。
 #[tauri::command]
 pub async fn agents_registry(agents: AgentsState<'_>) -> Result<Vec<crate::agents::AgentEnvStatus>, String> {
-    Ok(crate::agents::registry_status(&agents.db, &agents.tools))
+    let db = agents.db.clone();
+    let tools = agents.tools.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::agents::registry_status(&db, &tools))
+        .await
+        .map_err(|e| format!("读取 Agent 状态失败: {e}"))
 }
 
 /// 启用顺序（会话页 tab 顺序）。
@@ -565,9 +610,6 @@ pub async fn agents_enabled_get(agents: AgentsState<'_>) -> Result<Vec<String>, 
 
 #[tauri::command]
 pub async fn agents_enabled_set(agents: AgentsState<'_>, ids: Vec<String>) -> Result<(), String> {
-    for id in &ids {
-        // 立即断开被停用的 agent
-    }
     let before = crate::agents::enabled_agents(&agents.db);
     for id in &before {
         if !ids.contains(id) {
@@ -590,9 +632,9 @@ pub async fn agents_bootstrap(agents: AgentsState<'_>, db: DbState<'_>, id: Stri
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let mut pkg = pkg.as_str().to_owned();
+    // 升级 / 重装前先断开该适配器的旧连接（释放 Windows 文件锁，确保下次自动以新版本启动）
+    agents.disconnect(&id).await;
     if id == "deepseek" {
-        // 旧 ACP 桥可能已 disposed；修复前先结束连接，避免继续复用或安装时占用文件。
-        agents.disconnect("deepseek").await;
         // 安装当前选择方式对应的包（三方 ACP / 官方完整包）；dsh.cmd 方式无需安装。
         let mode = crate::agents::deepseek_source(&Default::default(), crate::agents::deepseek_mode_setting(&db).as_deref()).mode;
         pkg = crate::agents::deepseek_mode_package(&mode)
@@ -613,12 +655,21 @@ pub async fn agents_bootstrap(agents: AgentsState<'_>, db: DbState<'_>, id: Stri
         })?;
         crate::agents::mark_deepseek_verified()?;
     }
+    // 版本升级后清理旧版能力缓存（模型 / 配置选项列表），避免沿用旧版参数导致 -32602
+    let _ = db.set_setting(&format!("caps.{id}"), "");
+    {
+        use tauri::Emitter as _;
+        let _ = agents.app.emit("acp://caps-invalidated", serde_json::json!({ "agentType": id }));
+    }
     Ok(installed)
 }
 
 #[tauri::command]
 pub async fn setup_status(agents: AgentsState<'_>) -> Result<SetupStatus, String> {
-    Ok(agents.setup_status())
+    let mgr = agents.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || mgr.setup_status())
+        .await
+        .map_err(|e| format!("读取环境状态失败: {e}"))
 }
 
 /// Import a bounded skin package into the skin store.
@@ -1001,7 +1052,17 @@ pub async fn clipboard_write_text(text: String) -> Result<(), String> {
 /// 读系统剪贴板文本。
 #[tauri::command]
 pub async fn clipboard_read_text() -> Result<String, String> {
-    crate::fsops::read_text_from_clipboard()
+    tauri::async_runtime::spawn_blocking(crate::fsops::read_text_from_clipboard)
+        .await
+        .map_err(|e| format!("读取剪贴板失败: {e}"))?
+}
+
+/// 读系统剪贴板图片（截图 / 复制的图片文件），返回 [(mime, base64)]。
+#[tauri::command]
+pub async fn clipboard_read_images() -> Result<Vec<(String, String)>, String> {
+    tauri::async_runtime::spawn_blocking(crate::fsops::read_images_from_clipboard)
+        .await
+        .map_err(|e| format!("读取剪贴板图片失败: {e}"))?
 }
 
 /// 导出项目/上下文/条目/工作流到桌面 JSON 备份，返回文件路径。
@@ -1109,9 +1170,10 @@ pub async fn ui_log(kind: String, text: String) -> Result<(), String> {
 /// 在 VS Code 中打开目录（路径可在设置 → 环境与路径指定，留空自动检测）。
 #[tauri::command]
 pub async fn fs_open_vscode(agents: AgentsState<'_>, path: String) -> Result<(), String> {
-    let code = agents
-        .tools
-        .vscode_exe()
+    let tools = agents.tools.clone();
+    let code = tauri::async_runtime::spawn_blocking(move || tools.vscode_exe())
+        .await
+        .map_err(|e| format!("查找 VS Code 失败: {e}"))?
         .ok_or_else(|| "未找到 VS Code：请在「设置 → 环境与路径」填写 code 路径".to_string())?;
     fsops::open_in_vscode(&code.to_string_lossy(), &path)
 }
@@ -1122,8 +1184,8 @@ pub async fn agents_uninstall(agents: AgentsState<'_>, db: DbState<'_>, id: Stri
     let sp = crate::agents::spec(&id).ok_or_else(|| format!("未知的 Agent：{id}"))?;
     let pkg = sp.npm.as_ref().ok_or_else(|| format!("{} 为二进制发行，无需卸载适配器。", sp.name))?;
     let mut pkg = pkg.clone();
+    agents.disconnect(&id).await;
     if id == "deepseek" {
-        agents.disconnect("deepseek").await;
         let mode = crate::agents::deepseek_source(&Default::default(), crate::agents::deepseek_mode_setting(&db).as_deref()).mode;
         pkg = crate::agents::deepseek_mode_package(&mode)
             .ok_or("当前 DeepSeek 方式为本地 dsh.cmd，无需卸载")?
@@ -1137,9 +1199,15 @@ pub async fn agents_uninstall(agents: AgentsState<'_>, db: DbState<'_>, id: Stri
         .filter(|s| !s.is_empty());
     let tools = agents.tools.clone();
     let pkg2 = pkg.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::agents::uninstall_adapter(&tools, &pkg2, proxy.as_deref()))
+    let out = tauri::async_runtime::spawn_blocking(move || crate::agents::uninstall_adapter(&tools, &pkg2, proxy.as_deref()))
         .await
-        .map_err(|e| format!("卸载任务失败: {e}"))?
+        .map_err(|e| format!("卸载任务失败: {e}"))??;
+    let _ = db.set_setting(&format!("caps.{id}"), "");
+    {
+        use tauri::Emitter as _;
+        let _ = agents.app.emit("acp://caps-invalidated", serde_json::json!({ "agentType": id }));
+    }
+    Ok(out)
 }
 
 /// Node 运行时探测结果（版本 / 来源 / 是否满足 ≥22）。
@@ -1237,6 +1305,7 @@ pub async fn shidrive_agent_config_get(db: DbState<'_>) -> Result<Value, String>
         "base_url": c.base_url, "model": c.model, "models": c.models,
         "max_steps": c.max_steps, "temperature": c.temperature,
         "desktop_tools": c.desktop_tools, "vision": c.vision.unwrap_or(true),
+        "ask_mode": c.ask_mode.unwrap_or(false),
         "api_key_set": !c.api_key.trim().is_empty(), "configured": c.configured(),
     }))
 }
@@ -1256,6 +1325,11 @@ pub async fn shidrive_agent_config_set(
     if let Some(t) = c.temperature { if !(0.0..=2.0).contains(&t) { return Err("温度需在 0 ~ 2 之间".into()); } }
     c.api_key = match api_key { Some(k) => k.trim().to_string(), None => old.api_key };
     crate::agents::set_shidrive_agent_config(&db, &c)?;
+    let _ = db.set_setting("caps.shidrive", "");
+    {
+        use tauri::Emitter as _;
+        let _ = agents.app.emit("acp://caps-invalidated", serde_json::json!({ "agentType": "shidrive" }));
+    }
     agents.disconnect("shidrive").await;
     Ok(())
 }

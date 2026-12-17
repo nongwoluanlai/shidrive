@@ -200,7 +200,7 @@ import { confirmDialog, promptDialog } from "../dialog.svelte";
   // Clipboard for "copy / paste as duplicate". Only the workflow body is copied:
   // the pasted copy is always a manual, non-scheduled workflow so a paste can
   // never silently arm a second schedule.
-  let wfClipboard: { name: string; steps: WorkflowStep[]; edges: Edge[]; env: Record<string, string>; description: string } | null = null;
+  let wfClipboard: { name: string; steps: WorkflowStep[]; edges: Edge[]; env: Record<string, string>; description: string; ui_html: string } | null = null;
 
   function copyWorkflow(w: Workflow) {
     wfClipboard = {
@@ -209,6 +209,7 @@ import { confirmDialog, promptDialog } from "../dialog.svelte";
       steps: structuredClone($state.snapshot(w.steps)) as WorkflowStep[],
       edges: structuredClone($state.snapshot(w.edges ?? [])) as Edge[],
       env: structuredClone($state.snapshot(w.env ?? {})) as Record<string, string>,
+      ui_html: w.ui_html ?? "",
     };
     toast("ok", t("工作流已复制"));
   }
@@ -233,6 +234,7 @@ import { confirmDialog, promptDialog } from "../dialog.svelte";
         steps: structuredClone(src.steps),
         env: structuredClone(src.env),
         edges: structuredClone(src.edges),
+        ui_html: src.ui_html,
       });
       await refreshWorkflows();
       if (app.projectId !== projectId) return;

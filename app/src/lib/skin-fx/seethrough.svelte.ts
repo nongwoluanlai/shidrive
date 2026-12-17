@@ -31,6 +31,10 @@ export function inSeeThrough(x: number, y: number): boolean {
 
 const isChatInput = (el: EventTarget | null) => el instanceof HTMLTextAreaElement && el.matches(CHAT_INPUT);
 
+export function measureSeeThrough() {
+  if (see.active) measure();
+}
+
 /** 监听聊天输入框焦点；返回取消函数 */
 export function watchSeeThrough(): () => void {
   const onIn = (e: FocusEvent) => {

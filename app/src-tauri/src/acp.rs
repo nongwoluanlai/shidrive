@@ -93,10 +93,14 @@ struct TurnBuffer {
     tools: Vec<Value>,
     /// 尚未到达终态（completed / failed）的工具调用 ID，用于心跳超时时判断是否已自然收尾
     open_tools: HashSet<String>,
+    /// 尚未到达终态的后台任务 / 子智能体工具调用 ID：只要非空，即使 session/prompt 返回也不算回合结束
+    active_subagents: HashSet<String>,
     /// 最近一次收到 session/update 或交互事件的时间
     last_activity: Option<std::time::Instant>,
     /// Wakes the prompt owner when the adapter never answers a cancellation.
     abort: Arc<tokio::sync::Notify>,
+    /// Wakes the background-subagent wait loop whenever a subagent tool reaches a terminal state.
+    bg_notify: Arc<tokio::sync::Notify>,
 }
 
 pub struct AcpConnection {
@@ -118,6 +122,8 @@ pub struct AcpConnection {
     load_lock: Arc<tokio::sync::Mutex<()>>,
     /// cached capability fragments (models/modes/configOptions) from session responses
     caps_cache: Mutex<HashMap<String, Value>>,
+    /// recent tool_call metadata by (session_id -> toolCallId) for enriching sparse permission requests
+    tool_calls_cache: Mutex<HashMap<String, HashMap<String, Value>>>,
     /// sessions whose updates are being captured (history replay on bind)
     capturing: Arc<Mutex<HashSet<String>>>,
     captures: Arc<Mutex<HashMap<String, Vec<Value>>>>,
@@ -189,6 +195,7 @@ impl AcpConnection {
             loaded: Arc::new(Mutex::new(HashSet::new())),
             load_lock: Arc::new(tokio::sync::Mutex::new(())),
             caps_cache: Mutex::new(HashMap::new()),
+            tool_calls_cache: Mutex::new(HashMap::new()),
             capturing: Arc::new(Mutex::new(HashSet::new())),
             captures: Arc::new(Mutex::new(HashMap::new())),
             agent_info: Mutex::new(Value::Null),
@@ -311,7 +318,10 @@ impl AcpConnection {
             }, agent_client_protocol::on_receive_request!())
             .on_receive_request(async move |request: protocol::RequestPermissionRequest, responder, cx| {
                 let conn = permission_conn.upgrade().ok_or_else(SdkError::internal_error)?;
-                let Some((request_id, rx)) = conn.enqueue_decision(&request.session_id.to_string(), serde_json::to_value(request)?, false)? else {
+                let sid = request.session_id.to_string();
+                let mut params = serde_json::to_value(request)?;
+                conn.enrich_permission_params(&sid, &mut params);
+                let Some((request_id, rx)) = conn.enqueue_decision(&sid, params, false)? else {
                     return responder.respond(protocol::RequestPermissionResponse::new(protocol::RequestPermissionOutcome::Cancelled));
                 };
                 let guard = UserDecisionGuard { connection: permission_conn.clone(), request_id };
@@ -398,15 +408,13 @@ impl AcpConnection {
             let buffers = self.buffers.lock().unwrap();
             for buf in buffers.values() {
                 buf.abort.notify_one();
+                buf.bg_notify.notify_waiters();
             }
         }
-        // Windows：先按 PID 终止整棵进程树（适配器派生的 codex/node 孙进程
-        // 不随直接子进程死亡）；start_kill 作为兜底
+        // Windows：用原生 Win32 终止整棵进程树（不 spawn taskkill.exe，杜绝系统关机时的 0xc0000142）
         #[cfg(windows)]
         if let Some(pid) = self.child.lock().unwrap().as_ref().and_then(|c| c.id()) {
-            let _ = crate::setup::hide_console(&mut std::process::Command::new("taskkill"))
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .output();
+            crate::child_job::kill_process_tree(pid);
         }
         // Drop the handle after requesting termination: Tokio then reaps the
         // child even while the manager still caches this closed connection.
@@ -432,6 +440,9 @@ impl AcpConnection {
         params: Value,
         elicitation: bool,
     ) -> Result<Option<(String, tokio::sync::oneshot::Receiver<Value>)>, SdkError> {
+        // 先触达 buffers（全文件加锁顺序为 buffers -> requests），再持 requests 锁完成
+        // 门禁校验、入表与事件广播，避免释放 requests 后被取消事件抢先导致僵尸弹窗。
+        self.touch_activity(session_id);
         let mut requests = self.requests.lock().unwrap();
         if !self.is_alive() {
             return Err(SdkError::internal_error().data("适配器连接已断开"));
@@ -457,10 +468,6 @@ impl AcpConnection {
         );
         // Same lock for the gate, insertion, cancellation and emission: no
         // expired dialog can be published after its cancellation event.
-        // 必须先放开 requests 再碰 buffers：全文件的加锁顺序是 buffers -> requests，
-        // 反过来拿着 requests 去拿 buffers 会和 cancel / begin_turn / end_turn 死锁。
-        drop(requests);
-        self.touch_activity(session_id);
         let _ = self.app.emit(event, json!({
             "requestId": key, "agentType": self.agent_type, "sessionId": session_id, "params": params
         }));
@@ -496,7 +503,9 @@ impl AcpConnection {
             .unwrap_or_default()
             .to_string();
         let update = if matches!(utype.as_str(), "tool_call" | "tool_call_update") {
-            compact_tool_update(&raw)
+            let compacted = compact_tool_update(&raw);
+            self.record_tool_call(&session_id, &compacted);
+            compacted
         } else {
             raw
         };
@@ -546,13 +555,20 @@ impl AcpConnection {
                     }
                     "tool_call" | "tool_call_update" => {
                         let tid = update.get("toolCallId");
+                        let is_subagent_now = crate::acp_dialect::is_subagent_tool(&update);
                         if let Some(tid_s) = tid.and_then(Value::as_str) {
                             match update.get("status").and_then(Value::as_str) {
                                 Some("completed" | "failed" | "cancelled") => {
                                     buf.open_tools.remove(tid_s);
+                                    if buf.active_subagents.remove(tid_s) && buf.active_subagents.is_empty() {
+                                        buf.bg_notify.notify_waiters();
+                                    }
                                 }
                                 _ => {
                                     buf.open_tools.insert(tid_s.to_string());
+                                    if is_subagent_now {
+                                        buf.active_subagents.insert(tid_s.to_string());
+                                    }
                                 }
                             }
                         }
@@ -655,11 +671,102 @@ impl AcpConnection {
         cwd: &str,
         mcp_servers: Vec<protocol::McpServer>,
     ) -> Result<Value, String> {
-        self.preserving(
-            protocol::NewSessionRequest::new(cwd).mcp_servers(mcp_servers),
-            Some(Duration::from_secs(90)),
+        self.new_session_with_meta(cwd, mcp_servers, None).await
+    }
+
+    pub async fn new_session_with_meta(
+        &self,
+        cwd: &str,
+        mcp_servers: Vec<protocol::McpServer>,
+        meta: Option<serde_json::Map<String, Value>>,
+    ) -> Result<Value, String> {
+        let mut req = protocol::NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+        if let Some(m) = meta {
+            if !m.is_empty() {
+                req = req.meta(m);
+            }
+        }
+        self.preserving(req, Some(Duration::from_secs(90))).await
+    }
+
+    /// Adapter-reported version string from `initialize.agentInfo.version` (used to scope capability caches).
+    pub fn adapter_version(&self) -> String {
+        let info = self.agent_info.lock().unwrap();
+        info.get("agentInfo")
+            .and_then(|a| a.get("version"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Whether the adapter advertised `_session/steering` support in `initialize._meta` or `agentCapabilities._meta`.
+    pub fn supports_steering(&self) -> bool {
+        let info = self.agent_info.lock().unwrap();
+        let check = |root: Option<&Value>| {
+            root.and_then(|v| v.get("_meta"))
+                .and_then(|m| m.get("steering"))
+                .and_then(|s| s.get("supported"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        };
+        check(Some(&info)) || check(info.get("agentCapabilities"))
+    }
+
+    /// Send a mid-turn steering message (`_session/steering`) if supported by the adapter.
+    pub async fn steer_session(&self, sid: &str, text: &str) -> Result<Value, String> {
+        self.extension_request(
+            "_session/steering",
+            json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": text }],
+            }),
+            Some(Duration::from_secs(15)),
         )
         .await
+    }
+
+    fn record_tool_call(&self, session_id: &str, update: &Value) {
+        let Some(tid) = update.get("toolCallId").and_then(Value::as_str) else { return };
+        if tid.is_empty() {
+            return;
+        }
+        let mut all = self.tool_calls_cache.lock().unwrap();
+        let map = all.entry(session_id.to_string()).or_default();
+        if map.len() >= 200 && !map.contains_key(tid) {
+            map.clear();
+        }
+        let entry = map.entry(tid.to_string()).or_insert_with(|| json!({}));
+        if let (Some(dst), Some(src)) = (entry.as_object_mut(), update.as_object()) {
+            for k in ["title", "kind", "rawInput", "locations"] {
+                if let Some(v) = src.get(k) {
+                    let empty_str = v.as_str().is_some_and(|s| s.trim().is_empty());
+                    if !v.is_null() && !empty_str {
+                        dst.insert(k.to_string(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn enrich_permission_params(&self, session_id: &str, params: &mut Value) {
+        let Some(tid) = params
+            .get("toolCall")
+            .and_then(|tc| tc.get("toolCallId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let cached = self
+            .tool_calls_cache
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .and_then(|m| m.get(&tid))
+            .cloned();
+        if let Some(cached) = cached {
+            merge_tool_call_context(params, &cached);
+        }
     }
 
     pub async fn close_session(&self, sid: &str) -> Result<Value, String> {
@@ -817,6 +924,10 @@ impl AcpConnection {
         if option_id == "model" {
             if let Some(m) = cur.get_mut("models").and_then(|v| v.as_object_mut()) {
                 m.insert("currentModelId".into(), value.clone());
+            }
+        } else if option_id == "mode" {
+            if let Some(m) = cur.get_mut("modes").and_then(|v| v.as_object_mut()) {
+                m.insert("currentModeId".into(), value.clone());
             }
         }
     }
@@ -1064,8 +1175,30 @@ impl AcpConnection {
         let buffers = self.buffers.lock().unwrap();
         let buf = buffers.get(session_id).filter(|b| b.turn_id == turn_id)?;
         let since = buf.last_activity.map(|t| t.elapsed()).unwrap_or_default();
-        let looks_done = !buf.text.trim().is_empty() && buf.open_tools.is_empty();
-        Some((since, !buf.open_tools.is_empty(), looks_done, waiting_user))
+        let any_running = !buf.open_tools.is_empty() || !buf.active_subagents.is_empty();
+        let looks_done = !buf.text.trim().is_empty() && !any_running;
+        Some((since, any_running, looks_done, waiting_user))
+    }
+
+    /// Number of still-running background subagent/task tool calls in the active turn.
+    pub fn active_subagents_count(&self, session_id: &str, turn_id: &str) -> usize {
+        self.buffers
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .filter(|b| b.turn_id == turn_id)
+            .map(|b| b.active_subagents.len())
+            .unwrap_or(0)
+    }
+
+    /// Notified whenever tracked background subagents finish (or connection closes).
+    pub fn turn_bg_signal(&self, session_id: &str, turn_id: &str) -> Option<Arc<tokio::sync::Notify>> {
+        self.buffers
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .filter(|b| b.turn_id == turn_id)
+            .map(|b| b.bg_notify.clone())
     }
 
     /// 工具执行中允许的最长静默（远大于普通阈值：真卡死的工具也要能被收掉）
@@ -1315,6 +1448,31 @@ fn read_text_file_range(path: &str, line: Option<u64>, limit: Option<u64>) -> Re
     Ok(out.concat())
 }
 
+/// Fill missing tool metadata on sparse `session/request_permission` requests
+/// from previously seen `tool_call` / `tool_call_update` payloads.
+fn merge_tool_call_context(params: &mut Value, cached: &Value) {
+    let Some(tc) = params.get_mut("toolCall").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(src) = cached.as_object() else {
+        return;
+    };
+    for key in ["title", "kind", "rawInput", "locations"] {
+        let missing = match tc.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.trim().is_empty(),
+            Some(Value::Array(a)) => a.is_empty(),
+            Some(Value::Object(o)) => o.is_empty(),
+            _ => false,
+        };
+        if missing {
+            if let Some(v) = src.get(key) {
+                tc.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod audit_tests {
     use super::*;
@@ -1388,6 +1546,26 @@ mod audit_tests {
         let full = read_text_file_range(path, None, None).unwrap();
         let ranged = read_text_file_range(path, Some(2), Some(u64::MAX)).unwrap();
         assert_eq!(ranged, full.split_inclusive('\n').skip(1).collect::<String>());
+    }
+
+    #[test]
+    fn permission_params_inherit_cached_tool_call_metadata() {
+        let mut params = json!({
+            "sessionId": "s1",
+            "toolCall": { "toolCallId": "tc-1", "title": "" },
+            "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
+        });
+        let cached = json!({
+            "title": "Run shell: cargo test",
+            "kind": "execute",
+            "rawInput": { "command": "cargo test" },
+            "locations": [{ "path": "Cargo.toml" }]
+        });
+        merge_tool_call_context(&mut params, &cached);
+        assert_eq!(params["toolCall"]["title"], "Run shell: cargo test");
+        assert_eq!(params["toolCall"]["kind"], "execute");
+        assert_eq!(params["toolCall"]["rawInput"]["command"], "cargo test");
+        assert_eq!(params["toolCall"]["locations"][0]["path"], "Cargo.toml");
     }
 }
 

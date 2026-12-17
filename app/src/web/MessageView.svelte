@@ -80,12 +80,16 @@
 
 {#if item.kind === "user"}
   <div class="row user">
-    <div class="bubble">{userText}</div>
+    <div class="user-col">
+      <div class="bubble">{userText}</div>
+      {#if item.time}<div class="msg-time user-time">{item.time}</div>{/if}
+    </div>
   </div>
 {:else if item.kind === "assistant"}
   <div class="row assistant">
     <div class="md">{@html html}</div>
     {#if item.streaming}<span class="caret pulse"></span>{/if}
+    {#if !item.streaming && item.time}<div class="msg-time">{item.time}</div>{/if}
   </div>
 {:else if item.kind === "thought"}
   <div class="row thought">
@@ -116,10 +120,13 @@
 <style>
   .row { padding: 6px 0; max-width: 100%; content-visibility: auto; contain-intrinsic-size: auto 80px; }
   .user { display: flex; justify-content: flex-end; }
+  .user-col { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; max-width: min(85%, 720px); }
   .bubble {
-    background: var(--user-bubble); color: var(--user-bubble-text, var(--text)); padding: 9px 14px; border-radius: var(--user-bubble-radius, 16px 16px 4px 16px); max-width: min(85%, 720px);
+    background: var(--user-bubble); color: var(--user-bubble-text, var(--text)); padding: 9px 14px; border-radius: var(--user-bubble-radius, 16px 16px 4px 16px); max-width: 100%;
     white-space: pre-wrap; word-break: break-word; user-select: text;
   }
+  .msg-time { font-size: 11.5px; color: var(--text-dim); opacity: 0.78; padding: 0 4px; font-variant-numeric: tabular-nums; }
+  .user-time { text-align: right; }
   .assistant { user-select: text; }
   .caret { display: inline-block; width: 8px; height: 16px; background: var(--accent); border-radius: 2px; vertical-align: text-bottom; margin-left: 2px; }
   .thought-head, .tool-head {

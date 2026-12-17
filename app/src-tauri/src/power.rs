@@ -14,10 +14,22 @@ pub const SETTING_PREVENT_SLEEP: &str = "system.prevent_sleep";
 pub const EVT_LOCK_CHANGED: &str = "system://lock-changed";
 
 static SCREEN_LOCKED: AtomicBool = AtomicBool::new(false);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static LOCK_APP: OnceLock<AppHandle> = OnceLock::new();
 
 pub fn is_screen_locked() -> bool {
     SCREEN_LOCKED.load(Ordering::SeqCst)
+}
+
+pub fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst)
+}
+
+pub fn mark_shutting_down() {
+    if !SHUTTING_DOWN.swap(true, Ordering::SeqCst) {
+        log::info!("[power] 系统正在关机/注销，原地终结子进程 Job（不再拉起外部清理进程）");
+        crate::child_job::terminate_all();
+    }
 }
 
 #[tauri::command]
@@ -198,6 +210,8 @@ mod win_lock {
 
     const HWND_MESSAGE: *mut c_void = -3isize as *mut c_void;
     const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
     const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
     const WTS_SESSION_LOCK: usize = 0x7;
     const WTS_SESSION_UNLOCK: usize = 0x8;
@@ -235,7 +249,7 @@ mod win_lock {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
     }
 
     #[link(name = "user32")]
@@ -256,6 +270,7 @@ mod win_lock {
             lp_param: *mut c_void,
         ) -> *mut c_void;
         fn DefWindowProcW(hwnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
         fn GetMessageW(lp_msg: *mut MSG, hwnd: *mut c_void, msg_filter_min: u32, msg_filter_max: u32) -> i32;
         fn TranslateMessage(lp_msg: *const MSG) -> i32;
         fn DispatchMessageW(lp_msg: *const MSG) -> isize;
@@ -289,12 +304,20 @@ mod win_lock {
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize {
-        if msg == WM_WTSSESSION_CHANGE {
-            match w_param {
+        match msg {
+            WM_QUERYENDSESSION => return 1,
+            WM_ENDSESSION => {
+                if w_param != 0 {
+                    super::mark_shutting_down();
+                }
+                return 0;
+            }
+            WM_WTSSESSION_CHANGE => match w_param {
                 WTS_SESSION_LOCK => super::set_screen_locked(true),
                 WTS_SESSION_UNLOCK => super::set_screen_locked(false),
                 _ => {}
-            }
+            },
+            _ => {}
         }
         unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
     }
@@ -309,7 +332,7 @@ mod win_lock {
             let _ = std::thread::Builder::new()
                 .name("shidrive-lock-monitor".into())
                 .spawn(|| unsafe {
-                    let hinst = GetModuleHandleW(ptr::null());
+                    let hinst = GetModuleHandleW(ptr::null()) as *mut c_void;
                     let cls = wide("ShiDriveLockMonitorWnd");
                     let wc = WNDCLASSW {
                         style: 0,
@@ -324,6 +347,9 @@ mod win_lock {
                         lpsz_class_name: cls.as_ptr(),
                     };
                     RegisterClassW(&wc);
+                    // 使用隐藏顶层窗口而非 HWND_MESSAGE：Win32 规定 message-only 窗口不接收
+                    // WM_QUERYENDSESSION / WM_ENDSESSION 系统广播，改用无父级隐藏窗口可同时
+                    // 收到锁屏通知与关机/注销广播。
                     let hwnd = CreateWindowExW(
                         0,
                         cls.as_ptr(),
@@ -333,7 +359,7 @@ mod win_lock {
                         0,
                         0,
                         0,
-                        HWND_MESSAGE,
+                        ptr::null_mut(),
                         ptr::null_mut(),
                         hinst,
                         ptr::null_mut(),
@@ -344,6 +370,7 @@ mod win_lock {
                     }
                     if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
                         log::warn!("[power] WTSRegisterSessionNotification 注册失败");
+                        let _ = DestroyWindow(hwnd);
                         return;
                     }
                     let mut msg: MSG = std::mem::zeroed();

@@ -317,9 +317,10 @@ fn skills_document(query: &str, port: u16) -> String {
 | `context_history` | 浏览提交历史（谁在什么时候做了什么、改了哪些文件） |
 | `context_search` | 按关键词搜索历史提交的摘要 / 涉及文件 / 内容 |
 | `workflow_list` | 列出项目的工作流（由使驾会话注入时默认当前会话的项目，否则默认「无项目」；可用 project_name 或 context_id 定位项目） |
-| `workflow_get` / `workflow_create` / `workflow_update` / `workflow_delete` | 查看/创建/更新/删除项目工作流。把用户常跑的命令（打包、构建、git 提交等）沉淀为工作流，用户可在使驾界面一键运行 |
-| `workflow_run` | 立即运行某个工作流，返回 run_id |
+| `workflow_get` / `workflow_create` / `workflow_update` / `workflow_delete` | 查看/创建/更新/删除项目工作流。支持 `ui_html` 字段为工作流提供自定义交互表单/小工具面板（支持表单联动与动态调用工作流） |
+| `workflow_run` | 立即运行某个工作流（支持可选 `env` 覆盖本次变量），返回 run_id |
 | `workflow_run_status` | 按 run_id 查询运行状态与日志末尾（运行后用它确认结果） |
+| `ui_theme_get` | 读取使驾当前的主题/皮肤/实时 CSS 变量与自定义工作流面板开发规范（编写 `ui_html` 前先调用它以贴合用户当前主题） |
 
 ## 工作规范
 
@@ -562,6 +563,7 @@ fn tool_definitions() -> Value {
                 "edges": {"type":"array","description":"有向连线（无环）。写法任选：{\"from\":0,\"to\":1}、{\"source\":\"构建\",\"target\":\"测试\"}、[0,1]；端点可用索引或唯一的节点名。索引基于你传入的 steps。省略或 [] = 按顺序串联。所有无前驱节点会自动从开始节点并行起跑。并行示例（打包后同时上传和通知）：steps=[打包,上传,通知] edges=[[0,1],[0,2]]。"},
                 "auto_layout": {"type":"boolean","description":"强制按连线重新布局（默认仅在有节点未给坐标时布局）"},
                 "env": {"type":"object","description":"工作流级环境变量（值支持 {{date:格式}} 插值）"},
+                "ui_html": {"type":"string","description":"可选：工作流自定义交互面板 HTML/CSS/JS（在隔离沙箱 iframe 内运行，直接复用使驾当前主题 CSS 变量，通过 window.shidrive 与工作流变量/运行/日志联动；开发前请先调用 ui_theme_get 查看当前主题与接口规范）"},
                 "schedule": {"type":"object","description":"定时调度 {\"kind\":\"interval|daily|weekly|once\", ...}；once 可加 \"delete_after_run\":true（成功执行后删除自身）；省略为手动"},
                 "description": {"type":"string"},
                 "enabled": {"type":"boolean","description":"默认 true"},
@@ -580,6 +582,7 @@ fn tool_definitions() -> Value {
                 "edges": {"type":"array","description":"格式同 workflow_create.edges"},
                 "auto_layout": {"type":"boolean","description":"按连线重新自动布局"},
                 "env": {"type":"object"},
+                "ui_html": {"type":"string","description":"更新工作流自定义交互面板 HTML/CSS/JS（传空字符串可清空自定义面板）"},
                 "schedule": {"type":"object"},
                 "enabled": {"type":"boolean"},
                 "project_name": {"type":"string"},
@@ -600,6 +603,7 @@ fn tool_definitions() -> Value {
             "description": "立即运行工作流（异步启动），返回 run_id；随后用 workflow_run_status 轮询结果与日志",
             "inputSchema": { "type":"object", "required":["name"], "properties":{
                 "name": {"type":"string"},
+                "env": {"type":"object","description":"可选：本次运行的变量覆盖（键值对）"},
                 "project_name": {"type":"string"},
                 "context_id": {"type":"string"}
             }}
@@ -611,6 +615,11 @@ fn tool_definitions() -> Value {
                 "run_id": {"type":"string","description":"workflow_run 返回的 run_id"},
                 "tail_lines": {"type":"integer","description":"返回日志末尾行数，默认 80"}
             }}
+        },
+        {
+            "name": "ui_theme_get",
+            "description": "读取使驾当前界面主题配置（明暗预设、强调色、圆角、字号、当前皮肤与实时计算后的 CSS 变量），以及工作流自定义面板 ui_html 的样式变量与 window.shidrive 联动 API 规范。开发工作流自定义页面前应先调用此工具。",
+            "inputSchema": { "type":"object", "properties":{} }
         }
     ])
 }
@@ -619,7 +628,7 @@ fn tool_error(msg: String) -> Result<Value, String> {
     Err(msg)
 }
 
-const KNOWN_TOOLS: [&str; 12] = [
+const KNOWN_TOOLS: [&str; 13] = [
     "context_get",
     "context_get_version",
     "context_update",
@@ -632,6 +641,7 @@ const KNOWN_TOOLS: [&str; 12] = [
     "workflow_delete",
     "workflow_run",
     "workflow_run_status",
+    "ui_theme_get",
 ];
 
 pub(crate) fn call_tool(state: &McpState, _app: &AppHandle, name: &str, args: &Value) -> Result<Value, String> {
@@ -642,9 +652,12 @@ pub(crate) fn call_tool(state: &McpState, _app: &AppHandle, name: &str, args: &V
             KNOWN_TOOLS.join("、")
         ));
     }
+    if name == "ui_theme_get" {
+        return call_ui_theme_get(state);
+    }
     // 工作流工具不依赖共享上下文，走独立分发
     if name.starts_with("workflow_") {
-        return call_workflow_tool(state, name, args);
+        return call_workflow_tool(Some(_app), state, name, args);
     }
     let ctx_id = args.get("context_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
     if ctx_id.is_empty() {
@@ -924,9 +937,98 @@ fn wf_public(w: &Workflow) -> Value {
         "steps": w.steps,
         "edges": w.edges,
         "env": w.env,
+        "ui_html": w.ui_html,
         "next_run_at": w.next_run_at,
         "last_run_at": w.last_run_at,
     })
+}
+
+/// 创建/更新工作流的精简回执：超长 ui_html（>2KB）只回传摘要与字节数，避免把十余 KB HTML 重复塞回 Agent 上下文。
+fn wf_public_compact(w: &Workflow) -> Value {
+    let ui_field = if w.ui_html.len() > 2048 {
+        Value::String(format!("（已保存自定义 UI 面板，共 {} 字节；如需全文请调 workflow_get）", w.ui_html.len()))
+    } else {
+        Value::String(w.ui_html.clone())
+    };
+    json!({
+        "id": w.id,
+        "name": w.name,
+        "description": w.description,
+        "enabled": w.enabled,
+        "trigger_type": w.trigger_type,
+        "schedule": w.schedule,
+        "steps": w.steps,
+        "edges": w.edges,
+        "env": w.env,
+        "ui_html": ui_field,
+        "ui_html_bytes": w.ui_html.len(),
+        "next_run_at": w.next_run_at,
+        "last_run_at": w.last_run_at,
+    })
+}
+
+fn call_ui_theme_get(state: &McpState) -> Result<Value, String> {
+    let theme: Value = state
+        .db
+        .get_setting("ui.theme")?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({ "preset": "dark", "accent": "#4da3ff", "radius": 10, "font_size": 14 }));
+    let skin = state
+        .db
+        .get_setting("ui.skin")?
+        .unwrap_or_else(|| "default".into());
+    let css_vars: Value = state
+        .db
+        .get_setting("ui.theme_vars")?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| {
+            json!({
+                "preset": theme.get("preset").and_then(|v| v.as_str()).unwrap_or("dark"),
+                "--bg": "#0e1017",
+                "--bg-panel": "#141722",
+                "--bg-elev": "#1b1f2e",
+                "--bg-elev2": "#232840",
+                "--border": "#262c40",
+                "--border-soft": "#1f2436",
+                "--text": "#e7eaf3",
+                "--text-dim": "#9ba3b8",
+                "--text-faint": "#69708a",
+                "--accent": theme.get("accent").and_then(|v| v.as_str()).unwrap_or("#4da3ff"),
+                "--accent-contrast": "#0a1020",
+                "--ok": "#4cc38a",
+                "--warn": "#e8a33d",
+                "--danger": "#e5686f",
+                "--code-bg": "#10131d",
+                "--radius": "10px"
+            })
+        });
+    Ok(json_bytes(&json!({
+        "theme": theme,
+        "skin": skin,
+        "css_vars": css_vars,
+        "workflow_ui_guide": {
+            "overview": "为工作流设置 ui_html（纯 HTML 片段，可含 <style> 与 <script>）即可在工作流页「工具面板」渲染交互式表单/小工具，无需构建打包。",
+            "theming": "宿主 iframe 自动注入使驾当前主题/皮肤的实时 CSS 变量（--bg, --bg-panel, --bg-elev, --bg-elev2, --border, --border-soft, --text, --text-dim, --text-faint, --accent, --accent-contrast, --ok, --warn, --danger, --code-bg, --radius, --font, --mono, --font-size），请优先使用 var(--...) 而不是硬编码颜色，并避免依赖外网 CDN。",
+            "built_in_classes": [
+                ".card（面板卡片）", ".grid / .grid-2 / .row（布局）", ".field（表单项，含 label 与 input/select/textarea）",
+                ".btn / .btn.primary / .btn.danger / .btn.sm（按钮）", ".badge / .badge.ok / .badge.warn / .badge.danger / .badge.accent（状态徽章）",
+                ".hint / .dim / .mono（辅助文本与等宽字体）"
+            ],
+            "js_bridge": {
+                "window.shidrive.getState()": "Promise<{ workflowId, workflowName, description, projectRoot, env, stepEnv, running, runId, status, lastRun, theme }>",
+                "window.shidrive.getRuns(limit?)": "Promise<Array<{ id, status, trigger, started_at, finished_at, log }>> — 查询最近运行历史",
+                "window.shidrive.setEnv(patch)": "Promise<void> — 写回工作流变量（同步更新 workflow.env 与同名变量节点，自动防抖保存）",
+                "window.shidrive.run(envOverrides?)": "Promise<boolean> — 用指定变量覆盖立即运行工作流并展开日志",
+                "window.shidrive.stop()": "Promise<void> — 停止当前运行",
+                "window.shidrive.pickFolder(title?)": "Promise<string | null> — 唤起系统目录选择器",
+                "window.shidrive.copy(text)": "Promise<void> — 复制文本到剪贴板",
+                "window.shidrive.toast(kind, text)": "void — 触发使驾右下角提示（kind: info|ok|warn|error）",
+                "window.shidrive.onLog(cb)": "订阅实时运行日志 (chunk, fullLog, runId, reset)",
+                "window.shidrive.onStatus(cb)": "订阅运行状态变化 ({ running, runId, status })，status 含 running/success/failed/stopped/idle",
+                "window.shidrive.onTheme(cb)": "订阅主题实时切换 ({ preset, vars })"
+            }
+        }
+    })))
 }
 
 fn parse_steps(raw: &Value) -> Result<Vec<WorkflowStep>, String> {
@@ -938,7 +1040,7 @@ fn parse_steps(raw: &Value) -> Result<Vec<WorkflowStep>, String> {
     }
 }
 
-fn call_workflow_tool(state: &McpState, name: &str, args: &Value) -> Result<Value, String> {
+fn call_workflow_tool(app: Option<&AppHandle>, state: &McpState, name: &str, args: &Value) -> Result<Value, String> {
     let project_id = resolve_project_id(state, args)?;
     match name {
         "workflow_list" => {
@@ -995,14 +1097,21 @@ fn call_workflow_tool(state: &McpState, name: &str, args: &Value) -> Result<Valu
             let trigger_type = args.get("trigger_type").and_then(|v| v.as_str()).unwrap_or(if schedule.is_some() { "schedule" } else { "manual" });
             let enabled = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
             let description = args.get("description").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let ui_html = args.get("ui_html").and_then(|v| v.as_str()).unwrap_or_default();
             let norm = crate::wf_graph::normalize(steps, raw_edges, relayout)?;
             let (steps, edges) = (norm.steps, norm.edges);
-            let w = state.db.create_workflow(&project_id, &wname, &description, enabled, trigger_type, schedule.as_ref(), &steps, &env, &edges)?;
+            let w = state.db.create_workflow_with_ui(&project_id, &wname, &description, enabled, trigger_type, schedule.as_ref(), &steps, &env, &edges, ui_html)?;
+            if let Some(a) = app {
+                let _ = a.emit(
+                    "wf://changed",
+                    json!({ "projectId": w.project_id, "workflowId": w.id, "action": "created" }),
+                );
+            }
             Ok(json_bytes(&json!({
                 "created": true,
                 "auto_adjustments": norm.notes,
                 "graph": crate::wf_graph::describe(&w.steps, &w.edges),
-                "workflow": wf_public(&w),
+                "workflow": wf_public_compact(&w),
             })))
         }
         "workflow_update" => {
@@ -1039,6 +1148,9 @@ fn call_workflow_tool(state: &McpState, name: &str, args: &Value) -> Result<Valu
             if let Some(raw) = args.get("env") {
                 w.env = serde_json::from_value(raw.clone()).map_err(|e| format!("env 格式不正确：{e}"))?;
             }
+            if let Some(v) = args.get("ui_html").and_then(|v| v.as_str()) {
+                w.ui_html = v.to_string();
+            }
             if let Some(raw) = args.get("schedule") {
                 w.schedule = serde_json::from_value(raw.clone()).ok();
                 if w.schedule.is_some() && w.trigger_type != "schedule" {
@@ -1052,11 +1164,17 @@ fn call_workflow_tool(state: &McpState, name: &str, args: &Value) -> Result<Valu
                 w.enabled = v;
             }
             let w = state.db.update_workflow(&w)?;
+            if let Some(a) = app {
+                let _ = a.emit(
+                    "wf://changed",
+                    json!({ "projectId": w.project_id, "workflowId": w.id, "action": "updated" }),
+                );
+            }
             Ok(json_bytes(&json!({
                 "updated": true,
                 "auto_adjustments": adjustments,
                 "graph": crate::wf_graph::describe(&w.steps, &w.edges),
-                "workflow": wf_public(&w),
+                "workflow": wf_public_compact(&w),
             })))
         }
         "workflow_delete" => {
@@ -1066,7 +1184,16 @@ fn call_workflow_tool(state: &McpState, name: &str, args: &Value) -> Result<Valu
             }
             let w = find_workflow_by_name_or_id(state, &project_id, key)?
                 .ok_or_else(|| format!("工作流「{key}」不存在。"))?;
+            if let Some(engine) = state.engine.get() {
+                engine.stop_workflows(&[w.id.clone()]);
+            }
             state.db.delete_workflow(&w.id)?;
+            if let Some(a) = app {
+                let _ = a.emit(
+                    "wf://changed",
+                    json!({ "projectId": w.project_id, "workflowId": w.id, "action": "deleted" }),
+                );
+            }
             Ok(json_bytes(&json!({ "deleted": true, "name": w.name })))
         }
         "workflow_run" => {
@@ -1076,8 +1203,11 @@ fn call_workflow_tool(state: &McpState, name: &str, args: &Value) -> Result<Valu
             }
             let w = find_workflow_by_name_or_id(state, &project_id, key)?
                 .ok_or_else(|| format!("工作流「{key}」不存在。"))?;
+            let env_overrides: Option<std::collections::BTreeMap<String, String>> = args
+                .get("env")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
             if let Some(engine) = state.engine.get() {
-                let run_id = engine.run_now(&w.id)?;
+                let run_id = engine.run_now_with_env(&w.id, env_overrides)?;
                 Ok(json_bytes(&json!({
                     "started": true,
                     "name": w.name,
@@ -1192,7 +1322,7 @@ fn usage_rules() -> &'static str {
     "1) 每轮开始先 context_get_version；版本比你读过的新（或本会话还没读过）就 context_get 阅读后再动手。\n\
 2) 有产出或分析结论（改了代码、定位了问题、做了决定、用户提出新要求）后，用 context_update 记录：base_version=读到的版本，只传改动的章节，内容精简；纯闲聊可不记。\n\
 3) 用户说「X 点提醒我 / 到时执行…」：用 workflow_create 建一次性定时工作流，schedule={\"kind\":\"once\",\"at\":\"YYYY-MM-DD HH:MM\",\"delete_after_run\":true}；提醒用 balloon 节点，执行任务用 shell 或 agent 节点。\n\
-4) 发现用户反复使用某条命令（构建、打包、测试、提交等），可简短询问是否加入项目工作流，同意后再 workflow_create。"
+4) 发现用户反复使用某条命令（构建、打包、测试、提交等），可简短询问是否加入项目工作流，同意后再 workflow_create；若工作流需要带联动表单或小工具界面，可先调用 ui_theme_get 获取当前主题与规范，再通过 ui_html 提供自定义交互面板。"
 }
 
 /// MCP initialize 的 instructions（部分客户端会放进系统提示词）。
@@ -1404,5 +1534,49 @@ mod assistant_tests {
         assert_eq!(f.len(), names.len());
         assert!(f.iter().all(|x| x["type"] == "function" && x["function"]["parameters"]["type"] == "object"));
         assert!(!tool_definitions().as_array().unwrap().iter().any(|x| x["name"] == "assistant_schedule_create"));
+    }
+
+    #[test]
+    fn ui_theme_get_and_workflow_ui_html_tools_work() {
+        let db = Arc::new(Db::open(std::path::Path::new(":memory:")).unwrap());
+        db.set_setting("ui.theme", r##"{"preset":"light","accent":"#268f78","radius":10,"font_size":14}"##).unwrap();
+        db.set_setting("ui.skin", "paper").unwrap();
+        let state = McpState {
+            db: db.clone(),
+            engine: std::sync::OnceLock::new(),
+            commit_lock: std::sync::Mutex::new(()),
+        };
+        let theme_raw = call_ui_theme_get(&state).unwrap();
+        let theme_val: Value = serde_json::from_str(theme_raw.as_str().unwrap()).unwrap();
+        assert_eq!(theme_val["skin"], "paper");
+        assert_eq!(theme_val["theme"]["preset"], "light");
+        assert!(theme_val["workflow_ui_guide"]["js_bridge"].is_object());
+
+        let created = call_workflow_tool(
+            None,
+            &state,
+            "workflow_create",
+            &json!({
+                "name": "tool-wf",
+                "steps": [{ "type": "shell", "command": "echo hi", "shell": "cmd" }],
+                "ui_html": "<button id='go'>Run</button>"
+            }),
+        )
+        .unwrap();
+        let created_v: Value = serde_json::from_str(created.as_str().unwrap()).unwrap();
+        assert_eq!(created_v["workflow"]["ui_html"], "<button id='go'>Run</button>");
+
+        let updated = call_workflow_tool(
+            None,
+            &state,
+            "workflow_update",
+            &json!({
+                "name": "tool-wf",
+                "ui_html": "<button id='go'>Run v2</button>"
+            }),
+        )
+        .unwrap();
+        let updated_v: Value = serde_json::from_str(updated.as_str().unwrap()).unwrap();
+        assert_eq!(updated_v["workflow"]["ui_html"], "<button id='go'>Run v2</button>");
     }
 }

@@ -3,7 +3,7 @@
 // - 到点时若该会话正在回答/加载，等它空闲再发（不打断当前回合）。
 // - 应用关闭期间错过的：启动时标记为「已错过」并记入全局日志，不自动补发，可在列表里手动「立即发送」。
 // - 目标会话未加载（太久没看过）时先切换过去加载历史再发，避免用不完整的缓存覆盖本地记录。
-import { app, chatKey, finishTurn, gotoSession, nextId, pushLocal, toast } from "./state.svelte";
+import { app, chatKey, finishTurn, formatNowTimestamp, gotoSession, nextId, pushLocal, toast } from "./state.svelte";
 import { api } from "./ipc";
 import { t } from "./i18n";
 import { logGlobal } from "./global-log.svelte";
@@ -167,15 +167,17 @@ async function fire(s: ScheduledSend) {
   // 与 ChatView.send() 相同的回合流程
   const requestId = nextId();
   app.promptRequests[key] = requestId;
-  app.pendingMessage[key] = pushLocal(key, { kind: "user", text: s.text });
+  app.pendingMessage[key] = pushLocal(key, { kind: "user", text: s.text, time: formatNowTimestamp() });
   app.streaming[key] = true;
+  let failed = false;
   try {
     await api.acpPrompt({ ...ctx }, s.agent, s.text, [], requestId);
   } catch (e) {
+    failed = true;
     if (app.promptRequests[key] === requestId) pushLocal(key, { kind: "error", text: String(e) });
     logGlobal("error", "chat", t("定时发送失败：{err}", { err: String(e) }));
   } finally {
-    if (app.activeTurn[key]?.turnId !== requestId) finishTurn(s.agent, ctx.id, requestId);
+    if (failed || app.activeTurn[key]?.turnId !== requestId) finishTurn(s.agent, ctx.id, requestId);
   }
 }
 
@@ -219,14 +221,22 @@ export function startScheduledSends() {
     }
   }
   if (changed) save();
-  setInterval(() => void tick(), 1000);
-  // Worker 计时不受后台节流影响；CSP 不允许时退回上面的 setInterval
+  // Worker 计时不受后台节流影响；CSP 不允许或异常时再退回主线程 setInterval（避免双倍触发）
+  let fallback: ReturnType<typeof setInterval> | null = null;
+  const startFallback = () => {
+    if (!fallback) fallback = setInterval(() => void tick(), 1000);
+  };
   try {
     const src = "setInterval(()=>postMessage(0),1000)";
-    const w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+    const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+    const w = new Worker(url);
+    URL.revokeObjectURL(url);
     w.onmessage = () => void tick();
-    w.onerror = () => w.terminate();
+    w.onerror = () => {
+      w.terminate();
+      startFallback();
+    };
   } catch {
-    /* setInterval fallback */
+    startFallback();
   }
 }

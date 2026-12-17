@@ -2,6 +2,8 @@
 
 mod acp;
 mod acp_agent;
+mod acp_dialect;
+mod agy_proxy;
 mod assistant;
 mod voice;
 mod agents;
@@ -68,19 +70,24 @@ fn init_logger(debug: bool) {
         fn flush(&self) {}
     }
 
-    // 文件日志常开（Info 级）：无论是否 --debug 都能排查问题；--debug 额外输出 stderr
-    let file = {
-        let dir = std::env::var("APPDATA")
-            .map(|a| std::path::PathBuf::from(a).join("com.shidrive.desktop").join("logs"))
-            .unwrap_or_default();
+    // 文件日志常开（Info 级）：无论是否 --debug 都能排查问题；--debug 额外输出 stderr。
+    // 启动时按 5 MiB 轮转一次，避免日志长期无限膨胀。
+    let file = std::env::var("APPDATA").ok().and_then(|a| {
+        let dir = std::path::PathBuf::from(a).join("com.shidrive.desktop").join("logs");
         let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("shidrive.log");
+        if std::fs::metadata(&log_path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
+            let bak = dir.join("shidrive.log.1");
+            let _ = std::fs::remove_file(&bak);
+            let _ = std::fs::rename(&log_path, &bak);
+        }
         OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join("shidrive.log"))
+            .open(&log_path)
             .ok()
             .map(Mutex::new)
-    };
+    });
     let _ = log::set_boxed_logger(Box::new(FileLogger {
         file,
         stderr: debug,
@@ -99,10 +106,21 @@ fn graceful_exit(app: &tauri::AppHandle) {
     if let Some(web) = app.try_state::<crate::web::WebManager>() {
         web.stop();
     }
+    if let Some(voice) = app.try_state::<Arc<crate::voice::VoiceRuntime>>() {
+        voice.stop_server();
+    }
     if let Some(mgr) = app.try_state::<std::sync::Arc<crate::manager::AgentManager>>() {
         let conns = mgr.connection_ids();
-        for id in conns {
-            tauri::async_runtime::block_on(mgr.disconnect(&id));
+        if !conns.is_empty() {
+            let mgr = mgr.inner().clone();
+            let _ = tauri::async_runtime::block_on(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    for id in conns {
+                        mgr.disconnect(&id).await;
+                    }
+                })
+                .await;
+            });
         }
     }
     if let Some(sleep) = app.try_state::<Arc<crate::power::SleepInhibitor>>() {
@@ -180,6 +198,11 @@ pub const WEBVIEW_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartSc
 fn main() {
     // 独立模式：shidrive.exe --coding-mcp [--port N] [--root DIR] [--token T] [--bind ADDR]
     let argv: Vec<String> = std::env::args().collect();
+    // 静默代理注入执行模式：shidrive.exe --agy-proxy-exec [--hide] <dll> -- <exe> [args...]
+    // 必须最先检查，避免把 `--` 后面的目标参数误判为 shidrive 自身标志。
+    if argv.get(1).map(|s| s.as_str()) == Some("--agy-proxy-exec") {
+        std::process::exit(agy_proxy::run_proxy_exec_cli(&argv[2..]));
+    }
     if argv.iter().any(|a| a == "--coding-mcp") {
         std::process::exit(coding_mcp::run(&argv));
     }
@@ -342,12 +365,16 @@ fn main() {
             commands::acp_session_new,
             commands::acp_deepseek_new,
             commands::acp_pi_login,
+            commands::acp_antigravity_proxy_install,
+            commands::acp_antigravity_login,
+            commands::acp_antigravity_usage,
             commands::deepseek_redetect,
             commands::deepseek_set_source,
             commands::deepseek_resolve_dsh,
             commands::pick_folder,
             commands::acp_prompt,
             commands::acp_cancel,
+            commands::acp_steer,
             commands::acp_set_mode,
             commands::acp_set_config_option,
             commands::acp_respond_permission,
@@ -362,6 +389,7 @@ fn main() {
             commands::active_runs,
             commands::fs_list,
             commands::fs_read,
+            commands::fs_read_image,
             commands::fs_write,
             commands::fs_create_file,
             commands::fs_create_dir,
@@ -451,6 +479,7 @@ fn main() {
             commands::skin_delete,
             commands::clipboard_write_text,
             commands::clipboard_read_text,
+            commands::clipboard_read_images,
             commands::ui_log,
             commands::fs_search,
             commands::fs_search_cancel,

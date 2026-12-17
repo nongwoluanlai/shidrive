@@ -1,7 +1,7 @@
 <script lang="ts">
   import { t } from "../i18n";
   // Collapsible file preview/editor pane. Save is debounced.
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { app, toast, openEditor } from "../state.svelte";
   import { api } from "../ipc";
   import Icon from "./Icon.svelte";
@@ -9,28 +9,65 @@
   import { md } from "../markdown";
 
   const ed = $derived(app.editor!);
-  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  type SaveSnap = { path: string; content: string; eol: "\r\n" | "\n" };
+  const pendingTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; snap: SaveSnap }>();
+  const writeChains = new Map<string, Promise<void>>();
 
   function applyEol(text: string, eol: "\r\n" | "\n"): string {
     return eol === "\r\n" ? text.replace(/\r?\n/g, "\r\n") : text.replace(/\r\n/g, "\n");
   }
 
+  function commitSave(snap: SaveSnap) {
+    const prev = writeChains.get(snap.path) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await api.fsWrite(snap.path, applyEol(snap.content, snap.eol));
+          if (
+            app.editor?.path === snap.path &&
+            app.editor.content === snap.content &&
+            app.editor.eol === snap.eol &&
+            !pendingTimers.has(snap.path)
+          ) {
+            app.editor.dirty = false;
+          }
+        } catch (e) {
+          toast("error", String(e));
+        }
+      })
+      .finally(() => {
+        if (writeChains.get(snap.path) === next) writeChains.delete(snap.path);
+      });
+    writeChains.set(snap.path, next);
+  }
+
+  function flushPendingSaves() {
+    for (const [path, entry] of pendingTimers) {
+      clearTimeout(entry.timer);
+      pendingTimers.delete(path);
+      commitSave(entry.snap);
+    }
+  }
+
   function queueSave() {
     if (!app.editor) return;
     app.editor.dirty = true;
-    if (saveTimer) clearTimeout(saveTimer);
-    // snapshot at queue time: if the user opens another file before the timer
-    // fires, these edits must land on the file they were typed into
-    const snap = { path: app.editor.path, content: app.editor.content, eol: app.editor.eol };
-    saveTimer = setTimeout(async () => {
-      try {
-        await api.fsWrite(snap.path, applyEol(snap.content, snap.eol));
-        if (app.editor?.path === snap.path) app.editor.dirty = false;
-      } catch (e) {
-        toast("error", String(e));
-      }
+    // snapshot at queue time: per-path debounce + serialized writes ensure fast
+    // file switches never cancel an older file's pending write or reorder writes
+    const snap: SaveSnap = { path: app.editor.path, content: app.editor.content, eol: app.editor.eol };
+    const existing = pendingTimers.get(snap.path);
+    if (existing) clearTimeout(existing.timer);
+    const timer = setTimeout(() => {
+      pendingTimers.delete(snap.path);
+      commitSave(snap);
     }, 500);
+    pendingTimers.set(snap.path, { timer, snap });
   }
+
+  onDestroy(() => {
+    flushPendingSaves();
+  });
 
   function toggleEol() {
     if (!app.editor || app.editor.binary) return;
@@ -38,9 +75,93 @@
     queueSave();
   }
 
+  // ================= 图片预览 =================
+  const RASTER_IMG_RE = /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i;
+  const isRasterImage = $derived(!!ed && ed.binary && RASTER_IMG_RE.test(ed.path));
+  const isSvg = $derived(!!ed && !ed.binary && /\.svg$/i.test(ed.path));
+  let svgPreview = $state(true);
+  const showImage = $derived(isRasterImage || (isSvg && svgPreview));
+
+  let imgUrl = $state("");
+  let imgSize = $state(0);
+  let imgDim = $state<{ w: number; h: number } | null>(null);
+  let imgErr = $state("");
+  let imgLoading = $state(false);
+  let imgZoom = $state<number | "fit">("fit");
+
+  function fmtBytes(n: number): string {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function b64ToBlobUrl(mime: string, b64: string): string {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return URL.createObjectURL(new Blob([bytes], { type: mime }));
+  }
+
+  $effect(() => {
+    const path = ed?.path ?? "";
+    const active = showImage;
+    const svgText = isSvg ? ed?.content ?? "" : "";
+    let cancelled = false;
+    let createdUrl = "";
+
+    imgDim = null;
+    imgErr = "";
+    imgZoom = "fit";
+
+    if (!active || !path) {
+      imgUrl = "";
+      imgSize = 0;
+      imgLoading = false;
+      return;
+    }
+
+    if (isSvg) {
+      const blob = new Blob([svgText], { type: "image/svg+xml" });
+      createdUrl = URL.createObjectURL(blob);
+      imgUrl = createdUrl;
+      imgSize = blob.size;
+      imgLoading = false;
+    } else {
+      imgUrl = "";
+      imgSize = 0;
+      imgLoading = true;
+      void api
+        .fsReadImage(path)
+        .then(([mime, b64, size]) => {
+          if (cancelled) return;
+          createdUrl = b64ToBlobUrl(mime, b64);
+          imgUrl = createdUrl;
+          imgSize = size;
+          imgLoading = false;
+        })
+        .catch((e) => {
+          if (cancelled) return;
+          imgErr = String(e);
+          imgLoading = false;
+        });
+    }
+
+    return () => {
+      cancelled = true;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  });
+
+  function stepImgZoom(dir: 1 | -1) {
+    const curZ = imgZoom === "fit" ? 1 : imgZoom;
+    const nextZ = dir > 0 ? Math.min(8, +(curZ * 1.25).toFixed(2)) : Math.max(0.1, +(curZ / 1.25).toFixed(2));
+    imgZoom = nextZ;
+  }
+
   // ================= Markdown 预览 =================
-  const isMarkdown = $derived(!!ed && !ed.binary && /\.(md|markdown|mdx)$/i.test(ed.path));
-  let mdPreview = $state(false);
+  const MD_EXT_RE = /\.(md|markdown|mdx)$/i;
+  const isMarkdown = $derived(!!ed && !ed.binary && MD_EXT_RE.test(ed.path));
+  let mdPreview = $state(!!app.editor && !app.editor.binary && MD_EXT_RE.test(app.editor.path));
   const previewHtml = $derived(isMarkdown && mdPreview ? md(ed.content) : "");
 
   /** 文档里的相对链接以「这篇文档所在目录」为基准（而不是进程工作目录） */
@@ -78,10 +199,10 @@
     if (/^https?:\/\//i.test(target)) { void api.fsOpenDefault(target).catch((err) => toast("error", String(err))); return; }
     const path = resolveDocLink(target);
     try {
-      // 文档里的链接就在编辑器里打开（和搜索结果跳转一致）；不是文本文件再交给系统
+      // 文档里的链接就在编辑器里打开（和搜索结果跳转一致）；非文本且非图片再交给系统
       if (app.editor?.path === path) { app.editor.collapsed = false; return; }
       const [content, binary] = await api.fsRead(path);
-      if (binary) { void api.fsOpenDefault(path).catch(() => {}); return; }
+      if (binary && !RASTER_IMG_RE.test(path)) { void api.fsOpenDefault(path).catch(() => {}); return; }
       openEditor(path, content, binary);
     } catch (err) {
       toast("error", String(err));
@@ -216,25 +337,58 @@
     "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth", "boxSizing",
   ] as const;
   // 查找镜像（<mark>）与着色层（彩色文字）共用同一套对齐逻辑
+  // 1) 将 line-height 锁定为整数 px，消除长文件下非整数行高累计亚像素偏移；
+  // 2) 同步扣除 textarea 横/纵向滚动条占用，避免滚到底部/右侧时下层被提前截断（错位 ~9px）。
+  let lastSbH = -1;
+  let lastSbW = -1;
   function syncMirrorStyle() {
     if (!taEl) return;
+    taEl.style.lineHeight = "";
+    const rawCs = getComputedStyle(taEl);
+    const fs = parseFloat(rawCs.fontSize) || 12;
+    const intLh = `${Math.max(14, Math.round(fs * 1.6))}px`;
+    taEl.style.lineHeight = intLh;
     const cs = getComputedStyle(taEl);
+    const sbH = Math.max(0, taEl.offsetHeight - taEl.clientHeight);
+    const sbW = Math.max(0, taEl.offsetWidth - taEl.clientWidth);
+    lastSbH = sbH;
+    lastSbW = sbW;
+    const padB = (parseFloat(cs.paddingBottom) || 0) + sbH;
+    const padR = (parseFloat(cs.paddingRight) || 0) + sbW;
     for (const el of [mirrorEl, hlEl]) {
       if (!el) continue;
       for (const k of MIRROR_PROPS) (el.style as unknown as Record<string, string>)[k] = cs[k] as string;
+      el.style.lineHeight = intLh;
+      el.style.paddingBottom = `${padB}px`;
+      el.style.paddingRight = `${padR}px`;
       el.style.borderStyle = "solid";
       el.style.borderColor = "transparent";
     }
     if (gutterEl) {
       gutterEl.style.fontFamily = cs.fontFamily;
       gutterEl.style.fontSize = cs.fontSize;
-      gutterEl.style.lineHeight = cs.lineHeight;
+      gutterEl.style.lineHeight = intLh;
       gutterEl.style.paddingTop = cs.paddingTop;
+      gutterEl.style.paddingBottom = `${padB + 16}px`;
     }
     syncScroll();
   }
+  $effect(() => {
+    const el = taEl;
+    if (!el) return;
+    syncMirrorStyle();
+    const ro = new ResizeObserver(() => syncMirrorStyle());
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
   function syncScroll() {
     if (!taEl) return;
+    const sbH = Math.max(0, taEl.offsetHeight - taEl.clientHeight);
+    const sbW = Math.max(0, taEl.offsetWidth - taEl.clientWidth);
+    if (sbH !== lastSbH || sbW !== lastSbW) {
+      syncMirrorStyle();
+      return;
+    }
     for (const el of [mirrorEl, hlEl]) {
       if (!el) continue;
       el.scrollTop = taEl.scrollTop;
@@ -371,10 +525,11 @@
 
   async function openFind() {
     if (!ed || ed.binary) return;
-    if (mdPreview) {
-      mdPreview = false;
-      await tick();
-    }
+    // 预览态下没有源码文本框可定位：先切回源码（Markdown 预览 / SVG 图片预览）
+    let switched = false;
+    if (mdPreview) { mdPreview = false; switched = true; }
+    if (isSvg && svgPreview) { svgPreview = false; switched = true; }
+    if (switched) await tick();
     // 选中了单行短文本：作为查找词（与 VS Code 一致）
     if (taEl && document.activeElement === taEl) {
       const sel = taEl.value.slice(taEl.selectionStart, taEl.selectionEnd);
@@ -432,14 +587,15 @@
     }
   }
 
-  // 切换文件时保留查找框，但不沿用上一个文件的当前项；切文件时默认回到编辑态
+  // 切换文件时保留查找框，但不沿用上一个文件的当前项；Markdown 默认进入预览态
   let lastPath = "";
   $effect(() => {
     const p = ed?.path ?? "";
     if (p !== lastPath) {
       lastPath = p;
       cur = -1;
-      mdPreview = false;
+      mdPreview = !!ed && !ed.binary && MD_EXT_RE.test(p);
+      svgPreview = true;
     }
   });
   // 从预览切回编辑态时：同步行号槽/着色层样式与滚动
@@ -548,9 +704,9 @@
     for (let i = 0; i < n; i++) {
       if (hlPainted[i] === hlBlocks[i]) continue;
       changed++;
-      let blk = kids[i] as HTMLDivElement | undefined;
+      let blk = kids[i] as HTMLSpanElement | undefined;
       if (!blk) {
-        blk = document.createElement("div");
+        blk = document.createElement("span");
         el.appendChild(blk);
       }
       blk.innerHTML = hlBlocks[i]; // highlight.ts 已对文本做 HTML 转义，只含 <span class="tk-*">
@@ -592,7 +748,8 @@
       void hlEl.scrollHeight;
       // 整层重写（切换文件、打开了块注释）的 DOM 耗时不代表常规按键，不计入 paintMs
       if (changed <= 2) paintMs = settle(paintMs, performance.now() - t0 - tokenizeMs);
-      syncScroll();
+      if (isNewKey) syncMirrorStyle();
+      else syncScroll();
     } else {
       // 着色层刚出现：等 {#if} 创建节点后再写入、对齐样式
       hlReady = true;
@@ -681,6 +838,22 @@
     <span class="ppath" title={ed.path}>{relPath(ed.path)}</span>
     {#if ed.dirty}<span class="badge warn">{t("未保存")}</span>{/if}
     <span class="spacer"></span>
+    {#if isSvg}
+      <button
+        class="btn ghost sm"
+        class:active={svgPreview}
+        title={svgPreview ? t("切换回源码编辑") : t("预览图片")}
+        aria-pressed={svgPreview}
+        onclick={() => (svgPreview = !svgPreview)}
+      >{svgPreview ? t("源码") : t("预览")}</button>
+    {/if}
+    {#if showImage}
+      {#if imgDim}<span class="img-meta">{imgDim.w} × {imgDim.h}{imgSize ? ` · ${fmtBytes(imgSize)}` : ""}</span>{/if}
+      <button class="btn ghost sm" title={t("缩小")} onclick={() => stepImgZoom(-1)}>－</button>
+      <button class="btn ghost sm" title={t("适应窗口 / 100%")} onclick={() => (imgZoom = imgZoom === "fit" ? 1 : "fit")}>{imgZoom === "fit" ? t("适应") : `${Math.round(imgZoom * 100)}%`}</button>
+      <button class="btn ghost sm" title={t("放大")} onclick={() => stepImgZoom(1)}>＋</button>
+      <button class="btn ghost sm" title={t("用系统默认程序打开")} onclick={() => api.fsOpenDefault(ed.path).catch((e) => toast("error", String(e)))}>↗</button>
+    {/if}
     {#if isMarkdown}
       <button
         class="btn ghost sm"
@@ -737,7 +910,32 @@
       <button class="btn ghost sm" title={t("关闭 (Esc)")} onclick={() => closeFind()}><Icon name="close" size={12} /></button>
     </div>
   {/if}
-  {#if ed.binary}
+  {#if showImage}
+    <div class="img-preview">
+      {#if imgLoading}
+        <div class="empty">{t("加载图片中…")}</div>
+      {:else if imgErr}
+        <div class="empty">{imgErr}</div>
+      {:else if imgUrl}
+        <div class="img-stage" class:fit={imgZoom === "fit"}>
+          <img
+            src={imgUrl}
+            alt={relPath(ed.path)}
+            style={imgZoom === "fit" ? "" : `width:${imgDim ? Math.round(imgDim.w * imgZoom) + "px" : `${Math.round(imgZoom * 100)}%`}; max-width:none; max-height:none;`}
+            onload={(e) => {
+              const el = e.currentTarget as HTMLImageElement;
+              if (el.naturalWidth && el.naturalHeight) imgDim = { w: el.naturalWidth, h: el.naturalHeight };
+            }}
+            onerror={() => {
+              // 扩展名是图片但内容损坏 / 其实不是图片：给出明确提示，而不是留一块空白
+              imgUrl = "";
+              imgErr = t("无法预览这个图片（文件可能已损坏或不是有效的图片）");
+            }}
+          />
+        </div>
+      {/if}
+    </div>
+  {:else if ed.binary}
     <div class="empty">{t("无法预览二进制文件")}</div>
   {:else if isMarkdown && mdPreview}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -793,6 +991,45 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .img-meta {
+    font-size: 0.78em;
+    color: var(--text-faint);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .img-preview {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    background:
+      linear-gradient(45deg, color-mix(in srgb, var(--border-soft) 45%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--border-soft) 45%, transparent) 75%),
+      linear-gradient(45deg, color-mix(in srgb, var(--border-soft) 45%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--border-soft) 45%, transparent) 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 8px 8px;
+  }
+  .img-stage {
+    margin: auto;
+    padding: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .img-stage.fit {
+    width: 100%;
+    height: 100%;
+    box-sizing: border-box;
+  }
+  .img-stage.fit img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+  }
+  .img-stage img {
+    display: block;
+    border-radius: 4px;
+    box-shadow: 0 4px 20px #0004;
   }
   .spacer {
     flex: 1;
@@ -867,6 +1104,8 @@
     font-family: var(--mono);
     font-size: 0.86em;
     line-height: 1.6;
+    font-variant-ligatures: none;
+    font-kerning: none;
     padding: 12px 16px;
     resize: none;
     user-select: text;
@@ -984,6 +1223,8 @@
     scrollbar-gutter: stable;
     white-space: pre;
     overflow-wrap: normal;
+    font-variant-ligatures: none;
+    font-kerning: none;
     color: transparent;
     pointer-events: none;
     user-select: none;
@@ -1008,6 +1249,8 @@
     scrollbar-gutter: stable;
     white-space: pre;
     overflow-wrap: normal;
+    font-variant-ligatures: none;
+    font-kerning: none;
     color: var(--text);
     pointer-events: none;
     user-select: none;

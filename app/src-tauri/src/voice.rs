@@ -173,6 +173,9 @@ fn load_config(db: &Db) -> VoiceConfig {
     // 一次性把存量配置里的 read_full 压下去；想要的话在语音设置里重新勾选。
     if db.get_setting("voice.read_full_off_migrated").ok().flatten().as_deref() != Some("1") {
         cfg.read_full = false;
+        if let Ok(json) = serde_json::to_string(&cfg) {
+            let _ = db.set_setting(CFG_KEY, &json);
+        }
         let _ = db.set_setting("voice.read_full_off_migrated", "1");
     }
     cfg
@@ -284,8 +287,8 @@ impl VoiceRuntime {
 
     fn slot(&self, slot: Slot) -> &Mutex<Option<Server>> { match slot { Slot::Main => &self.server, Slot::Kws => &self.kws } }
 
-    /// 停掉全部语音服务实例（安装 / 删除组件前释放文件占用）
-    fn stop_server(&self) {
+    /// 停掉全部语音服务实例（安装 / 删除组件前或退出应用时释放文件占用）
+    pub fn stop_server(&self) {
         self.stop_slot(Slot::Main);
         self.stop_slot(Slot::Kws);
     }
@@ -319,6 +322,7 @@ impl VoiceRuntime {
             .stderr(Stdio::from(log));
         crate::setup::hide_console(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| format!("启动语音服务失败：{e}"))?;
+        crate::child_job::attach(&child);
         let stdin = child.stdin.take().ok_or("语音服务没有 stdin")?;
         let stdout = child.stdout.take().ok_or("语音服务没有 stdout")?;
         let (tx, rx) = mpsc::channel();

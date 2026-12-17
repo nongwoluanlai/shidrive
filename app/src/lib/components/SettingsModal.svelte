@@ -25,6 +25,7 @@
   let pythonPath = $state("");
   let nodePath = $state("");
   let proxy = $state("");
+  let acpProxyEnabled = $state(false);
   let vscodePath = $state("");
   let pathsLoaded = $state(false);
   let nodeStat = $state<NodeStat | null>(null);
@@ -126,6 +127,7 @@
     pythonPath = (await api.settingsGet("tools.python").catch(() => null)) ?? "";
     nodePath = (await api.settingsGet("tools.node").catch(() => null)) ?? "";
     proxy = (await api.settingsGet("network.proxy").catch(() => null)) ?? "";
+    acpProxyEnabled = (await api.settingsGet("network.acp_proxy_enabled").catch(() => null)) === "1";
     vscodePath = (await api.settingsGet("tools.vscode").catch(() => null)) ?? "";
     // 检测到 VS Code 而设置里没填 → 自动填入（保存后持久化）
     if (!vscodePath.trim()) {
@@ -152,6 +154,7 @@
             ["tools.python", ""],
             ["tools.node", ""],
             ["network.proxy", ""],
+            ["network.acp_proxy_enabled", "0"],
             ["tools.vscode", ""],
           ]
         : [
@@ -159,12 +162,13 @@
             ["tools.python", pythonPath.trim()],
             ["tools.node", nodePath.trim()],
             ["network.proxy", proxy.trim()],
+            ["network.acp_proxy_enabled", acpProxyEnabled ? "1" : "0"],
             ["tools.vscode", vscodePath.trim()],
           ];
       for (const [k, v] of pairs) await api.settingsSet(k, v);
       if (!clear && mcpPort.trim()) app.mcpPort = Number(mcpPort.trim()) || app.mcpPort;
       await loadPathSettings();
-      toast("ok", t(clear ? "已清除自定义路径（重启生效）" : "已保存（MCP 端口与解释器重启后完全生效；代理仅用于适配器安装）"));
+      toast("ok", t(clear ? "已清除自定义路径（重启生效）" : "已保存（MCP 端口与解释器重启后完全生效；ACP 代理将在下次连接适配器时生效）"));
     } catch (e) {
       toast("error", String(e));
     }
@@ -297,9 +301,10 @@
             <p class="note">{t("下载解压到用户数据目录 {path}，不影响系统 Node 环境；GitHub 较慢可先在下方填写代理。也可自行指定系统安装的 Node ≥ 22 路径。", { path: "tools\\node22" })}</p>
           </div>
           <div class="sec">
-            <h3>{t("网络代理（仅使驾自身依赖安装使用）")}</h3>
+            <h3>{t("网络代理")}</h3>
             <div class="field"><label>{t("HTTP 代理（如 http://127.0.0.1:10809）")}</label><input bind:value={proxy} placeholder={t("留空=直连")} /></div>
-            <p class="note">{t("只影响「安装适配器」与 node22 下载；工作流、ACP 会话、MCP 均不走此代理。")}</p>
+            <label class="check"><input type="checkbox" bind:checked={acpProxyEnabled} /> {t("同时将代理用于 ACP 会话（Codex / Claude / Antigravity 等，自动排除本机 MCP）")}</label>
+            <p class="note">{t("默认仅用于「安装适配器」与 node22 下载；勾选上方选项后，未单独配置代理的 ACP 会话也会继承此代理（自动配置 NO_PROXY 排除 127.0.0.1 / localhost）。也可在「Agent 管理」中为单个 Agent 单独指定代理或设 direct 强制直连。")}</p>
           </div>
           <div class="rowbtns">
             <button class="btn sm primary" onclick={() => savePaths()}>{t("保存路径与端口")}</button>

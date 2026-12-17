@@ -221,10 +221,16 @@ import { confirmDialog, promptDialog } from "../dialog.svelte";
     }
   }
 
+  const RASTER_IMG_RE = /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i;
+
   async function openFile(node: Node) {
     try {
-      const [content, binary] = await api.fsRead(node.path);
-      openEditor(node.path, content, binary);
+      if (RASTER_IMG_RE.test(node.path)) {
+        openEditor(node.path, "", true);
+      } else {
+        const [content, binary] = await api.fsRead(node.path);
+        openEditor(node.path, content, binary);
+      }
       selected = node.path;
       app.tab = "chat"; // 编辑器与聊天共存，打开文件时切到聊天页展示
     } catch (e) {

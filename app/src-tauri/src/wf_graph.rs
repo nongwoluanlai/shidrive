@@ -288,14 +288,18 @@ pub fn layout(steps: &mut [WorkflowStep], edges: &[(usize, usize)]) {
 /// 给 Agent 看的简明结构：「0 开始 → 1 构建, 2 测试」。
 pub fn describe(steps: &[WorkflowStep], edges: &[Edge]) -> Vec<String> {
     let label = |i: usize| {
-        let s = &steps[i];
+        let Some(s) = steps.get(i) else { return format!("{i}[?]") };
         let m = s.meta();
         let kind = serde_json::to_value(s).ok().and_then(|v| v.get("type").and_then(|t| t.as_str()).map(String::from)).unwrap_or_default();
         if m.name.is_empty() { format!("{i}[{kind}]") } else { format!("{i}[{kind}]{}", m.name) }
     };
     (0..steps.len())
         .map(|i| {
-            let next: Vec<String> = edges.iter().filter(|e| e.from as usize == i).map(|e| label(e.to as usize)).collect();
+            let next: Vec<String> = edges
+                .iter()
+                .filter(|e| e.from >= 0 && e.to >= 0 && e.from as usize == i && (e.to as usize) < steps.len())
+                .map(|e| label(e.to as usize))
+                .collect();
             if next.is_empty() { label(i) } else { format!("{} → {}", label(i), next.join(", ")) }
         })
         .collect()

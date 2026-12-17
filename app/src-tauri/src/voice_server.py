@@ -3,6 +3,7 @@
 # 父进程退出（stdin 关闭）后自动结束。不联网；只在工作目录写唤醒词列表（kws_keywords.txt）；日志写 stderr。
 # 唤醒词检测（kws_*）由使驾另起一个单线程实例运行，不与识别 / 合成抢同一把锁。
 import base64
+from collections import OrderedDict
 import json
 import os
 import re
@@ -14,7 +15,24 @@ _OUT = sys.stdout
 sys.stdout = sys.stderr  # 第三方库的 print 不得污染协议通道
 
 _lock = threading.Lock()
-_cache = {}
+_cache = OrderedDict()
+_MAX_CACHE = 3
+
+
+def _cache_get(key):
+    if key in _cache:
+        _cache.move_to_end(key)
+        return _cache[key]
+    return None
+
+
+def _cache_put(key, val):
+    _cache[key] = val
+    _cache.move_to_end(key)
+    while len(_cache) > _MAX_CACHE:
+        old_key, _ = _cache.popitem(last=False)
+        log("cache evicted", old_key)
+    return val
 
 
 def log(*a):
@@ -39,7 +57,8 @@ def pcm16_b64(samples, rate):
     if peak > 1.0:
         a = a / peak
     b = (np.clip(a, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
-    return {"rate": int(rate), "pcm": base64.b64encode(b).decode("ascii"), "seconds": round(a.size / float(rate), 3)}
+    rate_i = max(1, int(rate or 16000))
+    return {"rate": rate_i, "pcm": base64.b64encode(b).decode("ascii"), "seconds": round(a.size / float(rate_i), 3)}
 
 
 def p(d, *names):
@@ -50,17 +69,19 @@ def p(d, *names):
 
 def asr_model(d):
     key = ("asr", d)
-    if key not in _cache:
-        import sherpa_onnx
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+    import sherpa_onnx
 
-        model = p(d, "model.int8.onnx")
-        if not os.path.exists(model):
-            model = p(d, "model.onnx")
-        _cache[key] = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-            model=model, tokens=p(d, "tokens.txt"), use_itn=True, num_threads=threads(), language="auto"
-        )
-        log("asr loaded", d)
-    return _cache[key]
+    model = p(d, "model.int8.onnx")
+    if not os.path.exists(model):
+        model = p(d, "model.onnx")
+    m = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=model, tokens=p(d, "tokens.txt"), use_itn=True, num_threads=threads(), language="auto"
+    )
+    log("asr loaded", d)
+    return _cache_put(key, m)
 
 
 def op_asr(req):
@@ -68,6 +89,8 @@ def op_asr(req):
 
     rec = asr_model(req["dir"])
     raw = base64.b64decode(req["pcm"])
+    if len(raw) & 1:
+        raw = raw[:-1]
     a = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
     s = rec.create_stream()
     s.accept_waveform(int(req.get("rate", 16000)), a)
@@ -80,53 +103,56 @@ def op_asr(req):
 
 def tts_sherpa(kind, d):
     key = ("tts", kind, d)
-    if key not in _cache:
-        import sherpa_onnx
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+    import sherpa_onnx
 
-        fsts = ",".join(x for x in [p(d, n) for n in ("date.fst", "number.fst", "phone.fst", "date-zh.fst", "number-zh.fst", "phone-zh.fst")] if os.path.exists(x))
-        if kind == "vits":  # sherpa-vits 语音包：文件名 / 参数来自 voice.json
-            meta = json.load(open(p(d, "voice.json"), encoding="utf-8"))
-            rules = meta.get("rule_fsts")
-            if not isinstance(rules, list):
-                rules = [n for n in ("phone.fst", "date.fst", "number.fst", "new_heteronym.fst") if os.path.exists(p(d, n))]
-            fsts = ",".join(p(d, n) for n in rules if isinstance(n, str) and os.path.exists(p(d, n)))
-            dd = p(d, meta.get("dict") or "dict")
+    fsts = ",".join(x for x in [p(d, n) for n in ("date.fst", "number.fst", "phone.fst", "date-zh.fst", "number-zh.fst", "phone-zh.fst")] if os.path.exists(x))
+    if kind == "vits":  # sherpa-vits 语音包：文件名 / 参数来自 voice.json
+        with open(p(d, "voice.json"), encoding="utf-8") as _f:
+            meta = json.load(_f)
+        rules = meta.get("rule_fsts")
+        if not isinstance(rules, list):
+            rules = [n for n in ("phone.fst", "date.fst", "number.fst", "new_heteronym.fst") if os.path.exists(p(d, n))]
+        fsts = ",".join(p(d, n) for n in rules if isinstance(n, str) and os.path.exists(p(d, n)))
+        dd = p(d, meta.get("dict") or "dict")
 
-            def num(k, dv, lo, hi):
-                try:
-                    return max(lo, min(hi, float(meta.get(k, dv))))
-                except (TypeError, ValueError):
-                    return dv
+        def num(k, dv, lo, hi):
+            try:
+                return max(lo, min(hi, float(meta.get(k, dv))))
+            except (TypeError, ValueError):
+                return dv
 
-            mc = sherpa_onnx.OfflineTtsModelConfig(
-                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                    model=p(d, meta.get("model") or "model.onnx"), lexicon=p(d, meta.get("lexicon") or "lexicon.txt"),
-                    tokens=p(d, meta.get("tokens") or "tokens.txt"), dict_dir=dd if os.path.isdir(dd) else "",
-                    noise_scale=num("noise_scale", 0.667, 0.0, 1.5), noise_scale_w=num("noise_scale_w", 0.8, 0.0, 1.5),
-                ),
-                num_threads=threads(),
-            )
-        elif kind == "kokoro":
-            model = p(d, "model.int8.onnx") if os.path.exists(p(d, "model.int8.onnx")) else p(d, "model.onnx")
-            lex = ",".join(x for x in [p(d, "lexicon-us-en.txt"), p(d, "lexicon-zh.txt")] if os.path.exists(x))
-            mc = sherpa_onnx.OfflineTtsModelConfig(
-                kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
-                    model=model, voices=p(d, "voices.bin"), tokens=p(d, "tokens.txt"),
-                    data_dir=p(d, "espeak-ng-data"), dict_dir=p(d, "dict"), lexicon=lex,
-                ),
-                num_threads=threads(),
-            )
-        else:
-            mc = sherpa_onnx.OfflineTtsModelConfig(
-                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                    model=p(d, "model.onnx"), lexicon=p(d, "lexicon.txt"), tokens=p(d, "tokens.txt"), dict_dir=p(d, "dict"),
-                ),
-                num_threads=threads(),
-            )
-        cfg = sherpa_onnx.OfflineTtsConfig(model=mc, rule_fsts=fsts, max_num_sentences=1)
-        _cache[key] = sherpa_onnx.OfflineTts(cfg)
-        log("tts loaded", kind, d)
-    return _cache[key]
+        mc = sherpa_onnx.OfflineTtsModelConfig(
+            vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                model=p(d, meta.get("model") or "model.onnx"), lexicon=p(d, meta.get("lexicon") or "lexicon.txt"),
+                tokens=p(d, meta.get("tokens") or "tokens.txt"), dict_dir=dd if os.path.isdir(dd) else "",
+                noise_scale=num("noise_scale", 0.667, 0.0, 1.5), noise_scale_w=num("noise_scale_w", 0.8, 0.0, 1.5),
+            ),
+            num_threads=threads(),
+        )
+    elif kind == "kokoro":
+        model = p(d, "model.int8.onnx") if os.path.exists(p(d, "model.int8.onnx")) else p(d, "model.onnx")
+        lex = ",".join(x for x in [p(d, "lexicon-us-en.txt"), p(d, "lexicon-zh.txt")] if os.path.exists(x))
+        mc = sherpa_onnx.OfflineTtsModelConfig(
+            kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                model=model, voices=p(d, "voices.bin"), tokens=p(d, "tokens.txt"),
+                data_dir=p(d, "espeak-ng-data"), dict_dir=p(d, "dict"), lexicon=lex,
+            ),
+            num_threads=threads(),
+        )
+    else:
+        mc = sherpa_onnx.OfflineTtsModelConfig(
+            vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                model=p(d, "model.onnx"), lexicon=p(d, "lexicon.txt"), tokens=p(d, "tokens.txt"), dict_dir=p(d, "dict"),
+            ),
+            num_threads=threads(),
+        )
+    cfg = sherpa_onnx.OfflineTtsConfig(model=mc, rule_fsts=fsts, max_num_sentences=1)
+    m = sherpa_onnx.OfflineTts(cfg)
+    log("tts loaded", kind, d)
+    return _cache_put(key, m)
 
 
 # ---------------------------------------------------------------- TTS (角色语音包：ESPnet VITS → ONNX，日语 pyopenjtalk)
@@ -154,21 +180,24 @@ def g2p_accent_with_pause(text):
 
 def pack(d):
     key = ("pack", d)
-    if key not in _cache:
-        import onnxruntime as ort
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+    import onnxruntime as ort
 
-        meta = json.load(open(p(d, "voice.json"), encoding="utf-8"))
-        tok = meta.get("tokens", "tokens.json")
+    with open(p(d, "voice.json"), encoding="utf-8") as _f:
+        meta = json.load(_f)
+    tok = meta.get("tokens", "tokens.json")
+    with open(p(d, tok), encoding="utf-8") as _f:
         if tok.endswith(".json"):
-            tokens = json.load(open(p(d, tok), encoding="utf-8"))
+            tokens = json.load(_f)
         else:
-            tokens = [l.rstrip("\n").split(" ")[0] for l in open(p(d, tok), encoding="utf-8")]
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = threads()
-        sess = ort.InferenceSession(p(d, meta.get("model", "model.onnx")), sess_options=so, providers=["CPUExecutionProvider"])
-        _cache[key] = (meta, {t: i for i, t in enumerate(tokens)}, sess)
-        log("voice pack loaded", d)
-    return _cache[key]
+            tokens = [l.rstrip("\n").split(" ")[0] for l in _f]
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = threads()
+    sess = ort.InferenceSession(p(d, meta.get("model", "model.onnx")), sess_options=so, providers=["CPUExecutionProvider"])
+    log("voice pack loaded", d)
+    return _cache_put(key, (meta, {t: i for i, t in enumerate(tokens)}, sess))
 
 
 def tts_pack(d, text, speed):
@@ -387,7 +416,8 @@ def kws_setup(req):
     import sherpa_onnx
 
     vocab = spm_vocab(p(d, "bpe.model"))
-    known = set(l.split(" ")[0] for l in open(p(d, "tokens.txt"), encoding="utf-8") if l.strip())
+    with open(p(d, "tokens.txt"), encoding="utf-8") as _f:
+        known = set(l.split(" ")[0] for l in _f if l.strip())
     lines, names, shown = [], {}, []
     for w in words:
         toks = spm_encode(w, vocab)
@@ -417,6 +447,8 @@ def op_kws_feed(req):
     shown = kws_setup(req)
     k, st = _kws["spotter"], _kws["stream"]
     raw = base64.b64decode(req.get("pcm") or "")
+    if len(raw) & 1:
+        raw = raw[:-1]
     a = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
     hits = []
     if a.size:

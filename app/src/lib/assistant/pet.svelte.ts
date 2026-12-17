@@ -136,13 +136,34 @@ export function initPet(): () => void {
     listen("pet://summon", () => { if (enabled()) void summonPet(false).catch(() => {}); else void api.voiceWakeRaise().catch(() => {}); }),
     listen("pet://hidden", () => { pet.active = false; }),
   ];
-  // 状态变化频繁（录音电平、流式），节流到 ~12fps
-  const timer = setInterval(push, 80);
+  // 仅在桌宠激活时启动 80ms 状态推送，平时零后台定时器唤醒
+  let timer: ReturnType<typeof setInterval> | null = null;
+  const syncTimer = () => {
+    if (pet.active && !timer) {
+      timer = setInterval(() => {
+        if (!pet.active) {
+          if (timer) { clearInterval(timer); timer = null; }
+          return;
+        }
+        push();
+      }, 80);
+    } else if (!pet.active && timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+  const stopEffect = $effect.root(() => {
+    $effect(() => {
+      void pet.active;
+      syncTimer();
+    });
+  });
   // 主窗口被切回前台：桌宠交还给主界面
   const onFocus = () => { if (pet.active && !ga.busy && !vc.recording && !conv.active) hidePet(); };
   addEventListener("focus", onFocus);
   return () => {
-    clearInterval(timer);
+    stopEffect();
+    if (timer) { clearInterval(timer); timer = null; }
     removeEventListener("focus", onFocus);
     for (const o of offs) void o.then((f) => f());
   };

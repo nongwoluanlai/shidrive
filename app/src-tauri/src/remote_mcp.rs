@@ -579,7 +579,7 @@ impl RemoteManager {
                 *u = None;
             }
             if let Some(pid) = pid {
-                let _ = crate::setup::hide_console(&mut std::process::Command::new("taskkill")).args(["/F", "/T", "/PID", &pid.to_string()]).output();
+                crate::child_job::kill_process_tree(pid);
                 Self::log_into(&rt.logs, "隧道已停止，接入地址已清空".into());
             }
         }
@@ -603,7 +603,7 @@ impl RemoteManager {
                 }
             }
             if let Some(pid) = pid {
-                let _ = crate::setup::hide_console(&mut std::process::Command::new("taskkill")).args(["/F", "/T", "/PID", &pid.to_string()]).output();
+                crate::child_job::kill_process_tree(pid);
             }
             Self::log_into(&rt.logs, "服务已停止".into());
         }
@@ -718,7 +718,7 @@ fn start_quick_tunnel(rt: Arc<RemoteRuntime>, app: tauri::AppHandle, db: Arc<Db>
             }
             if std::time::Instant::now() > deadline {
                 rt_log_logs(&logs2, "获取隧道地址超时（90s），已终止 cloudflared".into());
-                let _ = crate::setup::hide_console(&mut std::process::Command::new("taskkill")).args(["/F", "/T", "/PID", &pid2.to_string()]).output();
+                crate::child_job::kill_process_tree(pid2);
                 reap_child_slot(&rt2);
                 if let Some(mut p) = rt2.cloudflared_pid.lock().ok() {
                     if *p == Some(pid2) { *p = None; }
@@ -750,7 +750,7 @@ fn cleanup_tunnel_child(rt: &RemoteRuntime, pid: u32) {
     } else {
         let cur = rt.cloudflared_pid.lock().map(|p| *p).unwrap_or(None);
         if cur == Some(pid) {
-            let _ = crate::setup::hide_console(&mut std::process::Command::new("taskkill")).args(["/F", "/T", "/PID", &pid.to_string()]).output();
+            crate::child_job::kill_process_tree(pid);
         }
     }
     if let Some(mut p) = rt.cloudflared_pid.lock().ok() {

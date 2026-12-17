@@ -82,6 +82,10 @@ body[data-skin-character="true"] .skin-character-stage {
   user-select: none;
   isolation: isolate;
 }
+body[data-skin-character="true"] .skin-character-stage.right {
+  left: auto;
+  right: 0;
+}
 /* 聊天输入框聚焦时，人物与聊天区重叠的那块淡出（mask 由 SkinCharacter 按重叠矩形生成） */
 @property --see { syntax: "<number>"; inherits: true; initial-value: 1; }
 .skin-character-stage { --see: 1; transition: --see .22s ease-out; }
@@ -90,6 +94,9 @@ body[data-skin-character="true"] .skin-character-stage {
   inset: 0;
   background: var(--skin-character, none) left bottom / contain no-repeat;
   filter: drop-shadow(3px 2px 7px #0006);
+}
+.skin-character-stage.right .skin-character {
+  background-position: right bottom;
 }
 @media (max-height: 580px) { body[data-skin-character="true"] .skin-character-stage { width: min(26vw, 300px); height: 160px; } }
 @media (max-height: 420px) { body[data-skin-character="true"] .skin-character-stage { display: none; } }

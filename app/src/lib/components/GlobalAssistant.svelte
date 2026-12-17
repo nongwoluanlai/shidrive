@@ -11,6 +11,7 @@
   import { t } from "../i18n";
   import { confirmDialog } from "../dialog.svelte";
   import { onSkinEvent } from "../skin-fx/bus";
+  import { skinCharUi, toggleCharSide } from "../skins.svelte";
   import { see } from "../skin-fx/seethrough.svelte";
   import { vc, inputEnabled, listenOnce, stopCapture, stopSpeaking, outputVoice, warmVoice } from "../assistant/voice.svelte";
   import { wk, wakeReady, setWake, chime, wakeQuip } from "../assistant/wake.svelte";
@@ -24,17 +25,24 @@
   const title = $derived(t(p.title || p.name));
   const nick = $derived(p.nick || p.name);
 
-  // ---------------- 位置：贴着人物舞台 ----------------
+  // ---------------- 位置：左下角 / 右下角切换（皮肤人物与全局助手联动） ----------------
+  const dockSide = $derived(skinCharUi.side);
+  function toggleDockSide() {
+    toggleCharSide();
+  }
+
   let stage = $state<{ left: number; top: number; width: number; height: number } | null>(null);
   let winH = $state(innerHeight);
+  let winW = $state(innerWidth);
   function measure() {
     winH = innerHeight;
+    winW = innerWidth;
     const el = document.querySelector(".skin-character-stage");
     const r = el?.getBoundingClientRect();
     stage = r && r.width > 40 && r.height > 40 ? { left: r.left, top: r.top, width: r.width, height: r.height } : null;
   }
   $effect(() => {
-    void app.skin; void style;
+    void app.skin; void style; void skinCharUi.side; void skinCharUi.hidden;
     let ro: ResizeObserver | null = null;
     const id = requestAnimationFrame(() => {
       measure();
@@ -43,27 +51,36 @@
     });
     return () => { cancelAnimationFrame(id); ro?.disconnect(); };
   });
-  /** 实际呈现样式：皮肤人物被隐藏（窗口太矮）时退回左下角简易助手 */
-  const mode = $derived(style === "plain" || !stage ? "plain" : style);
+  /** 实际呈现样式：皮肤人物被隐藏（设置隐藏或窗口太矮）时退回角落简易助手 */
+  const mode = $derived(style === "plain" || skinCharUi.hidden || !stage ? "plain" : style);
   const pos = $derived.by(() => {
     if (mode === "plain" || !stage) return { left: 14, bottom: 62 };
     const [ax, ay] = p.anchor ?? [54, 78];
-    const left = Math.round(stage.left + (stage.width * ax) / 100);
     const bottom = Math.round(winH - (stage.top + stage.height) + (stage.height * ay) / 100);
-    return { left: Math.max(8, left), bottom: Math.min(Math.max(8, bottom), winH - 160) };
+    const sayW = mode === "amadeus" ? 330 : 280;
+    const left =
+      dockSide === "right"
+        ? Math.max(8, Math.min(winW - sayW - 14, Math.round(stage.left + (stage.width * (100 - ax)) / 100 - sayW)))
+        : Math.max(8, Math.round(stage.left + (stage.width * ax) / 100));
+    return { left, bottom: Math.min(Math.max(8, bottom), winH - 160) };
   });
 
-  /** 控制台：舞台底部（人物脚下），宽度跟舞台走；展开的面板不高过说话气泡的底边 */
+  /** 控制台：舞台底部（人物脚下，随左右角移动），宽度跟舞台走；展开的面板不高过说话气泡的底边 */
   const dock = $derived.by(() => {
-    if (!stage) return { left: 10, bottom: 10, width: 320, panelMax: 300 };
+    if (!stage) return { left: dockSide === "right" ? Math.max(8, winW - 334) : 10, bottom: 10, width: 320, panelMax: 300 };
     const bottom = Math.max(8, Math.round(winH - (stage.top + stage.height)) + 10);
-    const left = Math.max(8, Math.round(stage.left + 10));
     const width = Math.round(Math.min(380, Math.max(260, stage.width - 20)));
+    const left =
+      dockSide === "right"
+        ? Math.max(8, Math.min(winW - width - 14, Math.round(stage.left + stage.width - width - 10)))
+        : Math.max(8, Math.round(stage.left + 10));
     const room = ga.bubble.visible ? pos.bottom - bottom - 96 : Math.min(winH * 0.62, 540);
     return { left, bottom, width, panelMax: Math.round(Math.max(140, room)) };
   });
   /** 聊天输入框聚焦且控制台压在聊天区上：控制台淡出（悬停恢复） */
-  const dockFaded = $derived(see.active && !!see.client && dock.left + dock.width > see.client.x);
+  const dockFaded = $derived(
+    see.active && !!see.client && dock.left < see.client.x + see.client.w && dock.left + dock.width > see.client.x,
+  );
 
   // ---------------- 卡片内容 ----------------
   const cardOpen = $derived(ga.bubble.visible || ga.composer || ga.panel !== null);
@@ -101,6 +118,35 @@
     void ga.focusRev;
     if (untrack(() => ga.composer)) void tick().then(() => inputEl?.focus());
   });
+
+  // 流式 Markdown 节流（180ms），避免每 token 全量解析 DOMPurify + TreeWalker
+  const GA_MD_THROTTLE = 180;
+  let liveHtml = $state("");
+  let streamPanelHtml = $state("");
+  let liveMdAt = 0;
+  let liveMdTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => {
+    const lt = liveText;
+    const st = streamingText || subText(ga.subs);
+    if (!busy && !lt) {
+      if (liveMdTimer) { clearTimeout(liveMdTimer); liveMdTimer = null; }
+      liveHtml = "";
+      streamPanelHtml = "";
+      return;
+    }
+    const render = () => {
+      liveMdAt = Date.now();
+      liveHtml = lt ? md(lt) : "";
+      streamPanelHtml = st ? md(st) : "";
+    };
+    if (Date.now() - liveMdAt >= GA_MD_THROTTLE) {
+      render();
+    } else {
+      if (liveMdTimer) clearTimeout(liveMdTimer);
+      liveMdTimer = setTimeout(() => { liveMdTimer = null; render(); }, GA_MD_THROTTLE);
+    }
+  });
+  $effect(() => () => { if (liveMdTimer) clearTimeout(liveMdTimer); });
 
   // 流式时贴底
   $effect(() => {
@@ -390,9 +436,12 @@
       if (!ok) return;
     }
     memBusy = true;
-    const n = await summarize(mode);
-    memBusy = false;
-    if (n !== null) toast("ok", mode === "consolidate" ? t("整理完成：现有 {n} 条记忆", { n }) : n ? t("提炼出 {n} 条新记忆", { n }) : t("没有发现新的值得记住的内容"));
+    try {
+      const n = await summarize(mode);
+      if (n !== null) toast("ok", mode === "consolidate" ? t("整理完成：现有 {n} 条记忆", { n }) : n ? t("提炼出 {n} 条新记忆", { n }) : t("没有发现新的值得记住的内容"));
+    } finally {
+      memBusy = false;
+    }
   }
   async function doClear() {
     const ok = await confirmDialog({ title: t("清空对话记录"), message: t("清空助手的全部对话记录？长期记忆不受影响。"), danger: true, confirmText: t("清空") });
@@ -485,7 +534,7 @@
       <div class="ga-empty">{t("还没有对话。")}</div>
     {/each}
     {#if busy}
-      <div class="ga-msg assistant"><div class="ga-msg-meta">{p.name}</div><div class="ga-md">{#if streamingText || ga.subs.length}{@html md(streamingText || subText(ga.subs))}{:else}<span class="ga-dots"><i></i><i></i><i></i></span>{/if}</div></div>
+      <div class="ga-msg assistant"><div class="ga-msg-meta">{p.name}</div><div class="ga-md">{#if streamingText || ga.subs.length}{@html streamPanelHtml}{:else}<span class="ga-dots"><i></i><i></i><i></i></span>{/if}</div></div>
     {/if}
   </div>
   <div class="ga-tools">
@@ -536,7 +585,7 @@
   {:else if busy}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="ga-md" onclick={onMdClick}>{@html md(liveText)}<span class="ga-caret"></span></div>
+    <div class="ga-md" onclick={onMdClick}>{@html liveHtml}<span class="ga-caret"></span></div>
   {:else}
     {#if page}
       {#key ga.bubble.index + ga.bubble.rev * 1000}
@@ -580,7 +629,7 @@
 
 {#if enabled()}
   {#if mode === "plain"}
-    <div class="ga-root ga-plain" role="complementary" aria-label={t("全局助手")}>
+    <div class="ga-root ga-plain" class:ga-right={dockSide === "right"} role="complementary" aria-label={t("全局助手")}>
       <button class="ga-launcher" class:on={cardOpen} class:busy title={t("全局助手")} onclick={onLauncher}>
         <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 3C6.9 3 3 6.4 3 10.6c0 2.3 1.2 4.4 3.1 5.8L5.4 20l4-2.1c.8.2 1.7.3 2.6.3 5.1 0 9-3.4 9-7.6S17.1 3 12 3Zm-4 8.8a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4Zm4 0a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4Zm4 0a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4Z"/></svg>
       </button>
@@ -602,6 +651,7 @@
             {@render stopSpeakBtn()}
             <button class="ga-icon" class:on={ga.panel === "chat"} title={t("对话记录")} onclick={() => openPanel("chat")}>☰</button>
             <button class="ga-icon" class:on={ga.panel === "memory"} title={t("长期记忆")} onclick={() => openPanel("memory")}>✦</button>
+            <button class="ga-icon" title={dockSide === "left" ? t("移到右下角") : t("移到左下角")} aria-label={dockSide === "left" ? t("移到右下角") : t("移到左下角")} onclick={toggleDockSide}>{dockSide === "left" ? "→" : "←"}</button>
             <button class="ga-icon" title={t("关闭")} onclick={close}>✕</button>
           </header>
 
@@ -695,6 +745,7 @@
             {@render stopSpeakBtn()}
             <button class="ga-icon sm" class:on={ga.panel === "chat"} title={t("对话记录")} aria-label={t("对话记录")} onclick={() => openPanel("chat")}>☰</button>
             <button class="ga-icon sm" class:on={ga.panel === "memory"} title={t("长期记忆")} aria-label={t("长期记忆")} onclick={() => openPanel("memory")}>✦</button>
+            <button class="ga-icon sm" title={dockSide === "left" ? t("移到右下角") : t("移到左下角")} aria-label={dockSide === "left" ? t("移到右下角") : t("移到左下角")} onclick={toggleDockSide}>{dockSide === "left" ? "→" : "←"}</button>
             <button class="ga-icon sm" title={t("关闭（点击人物重新打开）")} aria-label={t("关闭")} onclick={close}>✕</button>
           </div>
           {@render composeRow()}
@@ -713,6 +764,7 @@
   }
   .ga-root > * { pointer-events: auto; }
   .ga-root.ga-plain { left: 14px; bottom: 14px; }
+  .ga-root.ga-plain.ga-right { left: auto; right: 14px; }
 
   /* ---------- 通用卡片 ---------- */
   .ga-card {
@@ -732,6 +784,7 @@
   }
   .ga-card.wide { width: 360px; max-height: min(64vh, 560px); }
   .ga-plain .ga-card { position: absolute; left: 0; bottom: 48px; border-radius: 12px; max-width: calc(100vw - 28px); max-height: min(46vh, 420px, calc(100vh - 110px)); }
+  .ga-plain.ga-right .ga-card { left: auto; right: 0; }
   .ga-plain .ga-card.wide { max-height: min(64vh, 560px, calc(100vh - 110px)); }
   @keyframes ga-pop { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
 

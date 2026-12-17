@@ -46,6 +46,7 @@ export const ui = $state({
   workflows: [] as WorkflowSummary[],
   wfRunning: {} as Record<string, string>,
   wfLogs: {} as Record<string, string>,
+  wfLogRev: {} as Record<string, number>,
   wfRev: 0,
   /** 文件预览请求（聊天里点击路径时跳到文件页） */
   openFile: null as string | null,
@@ -126,10 +127,14 @@ export async function loadAll() {
   void refreshPermissions();
 }
 
+let projSeq = 0;
 export async function selectProject(id: string | null, keepContext = false) {
+  const seq = ++projSeq;
   ui.projectId = id;
   lsSet("project", id ?? "");
-  ui.contexts = id ? await api.contexts(id).catch((e) => { toast("error", errText(e)); return []; }) : [];
+  const list = id ? await api.contexts(id).catch((e) => { toast("error", errText(e)); return []; }) : [];
+  if (seq !== projSeq) return;
+  ui.contexts = list;
   if (!keepContext || !ui.contexts.some((c) => c.id === ui.contextId)) ui.contextId = ui.contexts[0]?.id ?? null;
   lsSet("context", ui.contextId ?? "");
   ui.wfRev++;
@@ -153,35 +158,55 @@ function blankChat(): ChatState {
   return { sessionId: null, title: null, items: [], running: false, turnId: null, loading: true, syncing: false, fromSnapshot: false, error: "", omitted: 0 };
 }
 
+const chatLoadSeq: Record<string, number> = {};
+const chatLru: string[] = [];
+function touchChatLru(key: string) {
+  const i = chatLru.indexOf(key);
+  if (i >= 0) chatLru.splice(i, 1);
+  chatLru.push(key);
+  while (chatLru.length > 8) {
+    const old = chatLru[0];
+    if (old === key || ui.chats[old]?.running) break;
+    chatLru.shift();
+    delete ui.chats[old];
+  }
+}
+
 /** 打开当前上下文 + Agent 的会话：先显示桌面端保存的快照，无快照时从 Agent 会话重放历史 */
 export async function openChat(force = false) {
   const ctx = ui.contextId, agent = ui.agent;
   if (!ctx || !agent) return;
   const key = chatKey(ctx, agent);
+  touchChatLru(key);
   const existing = ui.chats[key];
   if (existing && !force && !existing.error) { void refreshChatMeta(key, ctx, agent); return; }
+  const seq = (chatLoadSeq[key] = (chatLoadSeq[key] ?? 0) + 1);
   ui.chats[key] = existing ?? blankChat();
   const chat = ui.chats[key];
   chat.loading = true;
   chat.error = "";
   try {
     const r = await api.chat(ctx, agent);
+    if (chatLoadSeq[key] !== seq || ui.chats[key] !== chat) return;
     chat.sessionId = r.sessionId;
     chat.title = r.binding?.title ?? null;
-    chat.running = r.binding?.status === "running";
+    const wasRunning = chat.running;
+    chat.running = r.binding?.status === "running" || wasRunning;
     if (r.items?.length) {
-      chat.items = r.items.map((it) => ({ ...it, id: nid(), streaming: false }));
-      chat.omitted = r.omitted ?? 0;
-      chat.fromSnapshot = true;
+      if (!wasRunning) {
+        chat.items = r.items.map((it) => ({ ...it, id: nid(), streaming: false }));
+        chat.omitted = r.omitted ?? 0;
+        chat.fromSnapshot = true;
+      }
     } else if (!chat.running) {
       chat.items = [];
       chat.omitted = 0;
       if (r.sessionId) await syncHistory(key);
     }
   } catch (e) {
-    chat.error = errText(e);
+    if (chatLoadSeq[key] === seq && ui.chats[key] === chat) chat.error = errText(e);
   } finally {
-    chat.loading = false;
+    if (chatLoadSeq[key] === seq && ui.chats[key] === chat) chat.loading = false;
   }
 }
 
@@ -310,9 +335,11 @@ export async function answerPermission(req: PermissionReq, optionId: string) {
 }
 
 export async function logout() {
+  if (resyncTimer) { clearTimeout(resyncTimer); resyncTimer = null; }
   try { await api.logout(); } catch { /* ignore */ }
   ui.authed = false;
   ui.chats = {};
+  chatLru.length = 0;
 }
 
 // ---------------------------------------------------------------- live events
@@ -375,6 +402,8 @@ function finishTurn(chat: ChatState) {
   chat.running = false;
   chat.turnId = null;
   for (const it of chat.items) it.streaming = false;
+  const last = chat.items[chat.items.length - 1];
+  if (last && last.kind !== "user" && !last.time) last.time = nowTime();
 }
 
 let resyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -451,20 +480,30 @@ export function handleEvent(name: string, p: any) {
     case "acp://status": {
       const a = ui.agents.find((x) => x.id === p?.agentType);
       if (a) a.status = p.state;
+      if (p?.state === "disconnected" && p?.agentType) {
+        const suffix = `:${p.agentType}`;
+        for (const [k, chat] of Object.entries(ui.chats)) {
+          if (k.endsWith(suffix) && chat.running) finishTurn(chat);
+        }
+      }
       break;
     }
     case "wf://status":
       if (!p?.workflowId) return;
-      if (p.status === "running") { ui.wfRunning[p.workflowId] = p.runId; ui.wfLogs[p.runId] ??= ""; }
-      else delete ui.wfRunning[p.workflowId];
+      if (p.status === "running") {
+        ui.wfRunning[p.workflowId] = p.runId;
+        ui.wfLogs[p.runId] ??= "";
+        ui.wfLogRev[p.runId] = (ui.wfLogRev[p.runId] ?? 0) + 1;
+      } else delete ui.wfRunning[p.workflowId];
       for (const w of ui.workflows) if (w.id === p.workflowId) w.running = p.status === "running" ? p.runId : null;
       break;
     case "wf://log": {
       if (!p?.runId) return;
       const cur = (ui.wfLogs[p.runId] ?? "") + p.line + "\n";
       ui.wfLogs[p.runId] = cur.length > 400_000 ? cur.slice(cur.length - 300_000) : cur;
+      ui.wfLogRev[p.runId] = (ui.wfLogRev[p.runId] ?? 0) + 1;
       const keys = Object.keys(ui.wfLogs);
-      if (keys.length > 12) for (const k of keys.slice(0, keys.length - 12)) if (!Object.values(ui.wfRunning).includes(k)) delete ui.wfLogs[k];
+      if (keys.length > 12) for (const k of keys.slice(0, keys.length - 12)) if (!Object.values(ui.wfRunning).includes(k)) { delete ui.wfLogs[k]; delete ui.wfLogRev[k]; }
       break;
     }
     case "wf://deleted":

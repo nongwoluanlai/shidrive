@@ -67,6 +67,22 @@ export interface Toast {
 
 // IDs are UI identities, not process-local counters stored across restarts.
 export const nextId = () => crypto.randomUUID();
+export function formatNowTimestamp(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+export function formatDisplayTime(ts?: string | null): string {
+  if (!ts) return "";
+  const s = ts.trim().replace("T", " ");
+  const m = /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?/.exec(s);
+  if (!m) return s.length <= 16 ? s : s.slice(0, 16);
+  const now = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  const today = `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`;
+  if (m[1] === today) return m[3] ? `${m[2]}:${m[3]}` : m[2];
+  return `${m[1].slice(5)} ${m[2]}`;
+}
 export interface DraftImage { data: string; mime: string; preview: string }
 export interface TurnIdentity { sessionId: string; turnId: string; connectionId?: string; source?: string }
 
@@ -99,7 +115,9 @@ export const app = $state({
   /** ctxId:agent -> session title (local note or adapter-provided) */
   bindingTitleMap: {} as Record<string, string | null>,
   /** per-agent cached capability payload (models/configOptions) for pre-session display */
-  agentCaps: {} as Record<string, { models?: unknown; configOptions?: unknown }>,
+  agentCaps: {} as Record<string, { models?: unknown; configOptions?: unknown; _adapterVersion?: string }>,
+  /** ctxId:agent -> active background subagent count when session/prompt returned while subagents continue */
+  backgroundSubagents: {} as Record<string, number>,
   /** config chosen before a session existed; applied on session-ready */
   pendingCfg: {} as Record<string, Record<string, unknown>>,
   /** 用户显式选择的会话配置（模型/模式等），key=agent:cfgId；跨会话/重启记住 */
@@ -281,9 +299,86 @@ export function invalidateBindingRead(key: string) {
   app.bindingRev[key] = (app.bindingRev[key] ?? 0) + 1;
 }
 
+function normForTimeMatch(text: string): string {
+  return text
+    .replace(/\n\n\[图片 ×\d+\]$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+}
+
+/**
+ * 适配器 session/load 重放的历史通常不带时间戳；把同会话本地快照里已记录的
+ * 发出/回复时间按轮次与正文指纹合并回重放条目，避免切换上下文或重启后气泡时间被清零。
+ */
+function mergeRecordedTimes(nextItems: DisplayItem[], prevItems: DisplayItem[]) {
+  if (!prevItems.length || !nextItems.length) return;
+  type TurnInfo = { userNorm: string; userTime?: string; ansNorm: string; ansTime?: string };
+  const splitTurns = (list: DisplayItem[]) => {
+    const turns: { user?: DisplayItem; replies: DisplayItem[] }[] = [];
+    for (const it of list) {
+      if (it.kind === "user") {
+        turns.push({ user: it, replies: [] });
+      } else {
+        let cur = turns[turns.length - 1];
+        if (!cur) { cur = { replies: [] }; turns.push(cur); }
+        cur.replies.push(it);
+      }
+    }
+    return turns;
+  };
+  const turnInfo = (t: { user?: DisplayItem; replies: DisplayItem[] }): TurnInfo => {
+    const userNorm = t.user ? normForTimeMatch(t.user.text) : "";
+    const userTime = t.user?.time || undefined;
+    let ansNorm = "";
+    let ansTime: string | undefined;
+    for (let i = t.replies.length - 1; i >= 0; i--) {
+      if (!ansTime && t.replies[i].time) ansTime = t.replies[i].time;
+      if (!ansNorm && t.replies[i].kind === "assistant" && t.replies[i].text.trim()) {
+        ansNorm = normForTimeMatch(t.replies[i].text);
+      }
+    }
+    return { userNorm, userTime, ansNorm, ansTime };
+  };
+
+  const prevTurns = splitTurns(prevItems).map(turnInfo);
+  if (!prevTurns.some((p) => p.userTime || p.ansTime)) return;
+  const nextTurns = splitTurns(nextItems);
+  let cursor = 0;
+  for (let i = 0; i < nextTurns.length; i++) {
+    const nt = nextTurns[i];
+    const ni = turnInfo(nt);
+    let matched: TurnInfo | null = null;
+    for (let j = cursor; j < prevTurns.length; j++) {
+      const pt = prevTurns[j];
+      const userHit = !!ni.userNorm && ni.userNorm === pt.userNorm;
+      const ansHit = !ni.userNorm && !!ni.ansNorm && ni.ansNorm === pt.ansNorm;
+      if (userHit || ansHit) {
+        matched = pt;
+        cursor = j + 1;
+        break;
+      }
+    }
+    // 同长度同位置兜底（例如图片占位或上下文提示剥离导致文本略有差异）
+    if (!matched && prevTurns.length === nextTurns.length) {
+      matched = prevTurns[i];
+    }
+    if (!matched) continue;
+    if (nt.user && !nt.user.time && matched.userTime) {
+      nt.user.time = matched.userTime;
+    }
+    if (nt.replies.length && !ni.ansTime && matched.ansTime) {
+      nt.replies[nt.replies.length - 1].time = matched.ansTime;
+    }
+  }
+}
+
 export function setChatRows(key: string, rows: TranscriptRow[], sessionId = app.bindingSession[key] ?? null) {
   cancelPersist(key);
-  app.chat[key] = historyToItems(rows);
+  const prev = app.chatSession[key] === sessionId ? (app.chat[key] ?? []) : [];
+  const nextItems = historyToItems(rows);
+  if (prev.length) mergeRecordedTimes(nextItems, prev);
+  app.chat[key] = nextItems;
   app.chatSession[key] = sessionId;
   app.chatRev[key] = (app.chatRev[key] ?? 0) + 1;
   if (rows.length) persistChat(key);
@@ -487,6 +582,11 @@ function upsertTool(list: DisplayItem[], raw: ToolCallUpdate) {
     // tool_call_update for unknown id inside the most recent live tools block
     if (update.sessionUpdate === "tool_call_update") continue;
   }
+  const last = list[list.length - 1];
+  if (last && last.kind === "tools" && last.tools) {
+    last.tools.push(update);
+    return;
+  }
   list.push({ id: nextId(), kind: "tools", text: "", tools: [update] });
 }
 
@@ -564,11 +664,14 @@ export function applySessionUpdate(agentType: AgentType, contextId: string | nul
 }
 
 /** Return true only for the accepted completion (after-action must fire once). */
-export function applyBindingStatus(p: TurnIdentity & { contextId: string; agentType: string; status: string; reconciled?: boolean }): boolean {
+export function applyBindingStatus(
+  p: TurnIdentity & { contextId: string; agentType: string; status: string; reconciled?: boolean; backgroundSubagents?: number },
+): boolean {
   const key = chatKey(p.contextId, p.agentType);
   if (p.source === "workflow") return false;
   // 后端收尾幽灵运行态：无条件复位前端运行标志，不触发执行后动作
   if (p.reconciled && (p.status === "completed" || p.status === "interrupted")) {
+    delete app.backgroundSubagents[key];
     if (app.streaming[key] || app.activeTurn[key] || app.promptRequests[key]) {
       finishTurn(p.agentType, p.contextId);
     }
@@ -580,11 +683,17 @@ export function applyBindingStatus(p: TurnIdentity & { contextId: string; agentT
     app.activeTurn[key] = p;
     app.promptRequests[key] ??= p.turnId;
     app.streaming[key] = true;
+    if (typeof p.backgroundSubagents === "number" && p.backgroundSubagents > 0) {
+      app.backgroundSubagents[key] = p.backgroundSubagents;
+    } else {
+      delete app.backgroundSubagents[key];
+    }
     markTurn(key, true);
   } else if (p.status === "completed" || p.status === "interrupted") {
     const active = app.activeTurn[key];
     if (active && (active.turnId !== p.turnId || active.connectionId !== p.connectionId)) return false;
     if (!active && !app.streaming[key]) return false;
+    delete app.backgroundSubagents[key];
     finishTurn(p.agentType, p.contextId, active ? p.turnId : undefined);
     return true;
   }
@@ -596,7 +705,14 @@ export function finishTurn(agentType: AgentType, contextId: string | null, reque
   const key = chatKey(contextId, agentType);
   if (requestId && app.promptRequests[key] !== requestId) return;
   const list = app.chat[key];
-  if (list) for (const it of list) it.streaming = false;
+  if (list) {
+    for (const it of list) it.streaming = false;
+    // 记录本回合回答结束时间到最后一条非用户气泡上
+    const last = list[list.length - 1];
+    if (last && last.kind !== "user" && !last.time) {
+      last.time = formatNowTimestamp();
+    }
+  }
   const wasStreaming = !!app.streaming[key];
   app.streaming[key] = false;
   // A failed turn already reported agent.error; don't follow it with a "done" reaction.
@@ -604,6 +720,7 @@ export function finishTurn(agentType: AgentType, contextId: string | null, reque
   delete app.promptRequests[key];
   delete app.pendingMessage[key];
   delete app.activeTurn[key];
+  delete app.backgroundSubagents[key];
   markTurn(key, false);
   persistChat(key);
 }

@@ -30,10 +30,12 @@
     dirs[path] = { entries: dirs[path]?.entries ?? [], loading: true, error: "" };
     try {
       const r = await api.list(pid, path);
+      if (project?.id !== pid) return;
       if (!path) root = r.root;
       const entries = r.entries.slice().sort((a, b) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name, "zh-CN", { numeric: true }) : a.is_dir ? -1 : 1));
       dirs[path] = { entries, loading: false, error: "" };
     } catch (e) {
+      if (project?.id !== pid) return;
       dirs[path] = { entries: [], loading: false, error: errText(e) };
     }
   }
@@ -75,16 +77,20 @@
   }
 
   const IMG = /\.(png|jpe?g|gif|webp|bmp|ico)$/i;
+  let openFileSeq = 0;
   async function openFile(path: string) {
-    if (!project) return;
+    const pid = project?.id;
+    if (!pid) return;
+    const seq = ++openFileSeq;
     selected = path;
     previewLoading = true;
     try {
       if (IMG.test(path)) {
-        preview = { path, kind: "image", content: api.rawUrl(project.id, path), size: 0, lang: null, html: "" };
+        preview = { path, kind: "image", content: api.rawUrl(pid, path), size: 0, lang: null, html: "" };
         return;
       }
-      const r = await api.read(project.id, path);
+      const r = await api.read(pid, path);
+      if (seq !== openFileSeq || project?.id !== pid) return;
       if (r.tooLarge) { preview = { path, kind: "large", content: "", size: r.size, lang: null, html: "" }; return; }
       if (r.binary) { preview = { path, kind: "binary", content: "", size: r.size, lang: null, html: "" }; return; }
       const content = r.content ?? "";
@@ -92,12 +98,12 @@
       preview = { path, kind: "text", content, size: r.size, lang, html: "" };
       if (lang && content.length < 400_000) {
         await loadLangDeep(lang);
-        if (preview?.path === path) preview.html = renderHl(content, lang, path);
+        if (seq === openFileSeq && preview?.path === path) preview.html = renderHl(content, lang, path);
       }
     } catch (e) {
-      preview = { path, kind: "error", content: errText(e), size: 0, lang: null, html: "" };
+      if (seq === openFileSeq) preview = { path, kind: "error", content: errText(e), size: 0, lang: null, html: "" };
     } finally {
-      previewLoading = false;
+      if (seq === openFileSeq) previewLoading = false;
     }
   }
 
@@ -230,7 +236,7 @@
             <div class="md md-pv">{@html md(preview.content)}</div>
           {:else}
             <div class="code" class:wrap>
-              <div class="gutter mono" aria-hidden="true">{#each { length: lineCount } as _, i}<span>{i + 1}</span>{/each}</div>
+              <pre class="gutter mono" aria-hidden="true">{Array.from({ length: lineCount }, (_, i) => i + 1).join("\n")}</pre>
               {#if preview.html}<pre class="src hl mono">{@html preview.html}</pre>{:else}<pre class="src mono">{preview.content}</pre>{/if}
             </div>
           {/if}
@@ -275,7 +281,7 @@
   .pfoot { font-size: 12px; padding: 4px 12px calc(4px + var(--safe-b)); border-top: 1px solid var(--border-soft); }
   .code { display: flex; min-width: max-content; font-size: 13px; line-height: 1.55; }
   .code.wrap { min-width: 0; }
-  .gutter { display: flex; flex-direction: column; text-align: right; padding: 10px 10px 10px 12px; color: var(--text-faint); user-select: none; border-right: 1px solid var(--border-soft); position: sticky; left: 0; background: var(--bg); }
+  .gutter { margin: 0; text-align: right; padding: 10px 10px 10px 12px; color: var(--text-faint); user-select: none; border-right: 1px solid var(--border-soft); position: sticky; left: 0; background: var(--bg); white-space: pre; }
   .src { margin: 0; padding: 10px 14px; white-space: pre; tab-size: 4; user-select: text; flex: 1; }
   .code.wrap .src { white-space: pre-wrap; word-break: break-all; }
   .code.wrap .gutter { display: none; }

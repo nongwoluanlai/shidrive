@@ -47,25 +47,50 @@
 
   // 草稿按会话保存，切换上下文 / Agent 不丢
   let draftKey = "";
+  let draftTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingDraft: { k: string; val: string } | null = null;
+
+  function writeDraft(k: string, val: string) {
+    if (!k) return;
+    try { if (val) localStorage.setItem(DRAFT + k, val); else localStorage.removeItem(DRAFT + k); } catch { /* ignore */ }
+  }
+  function flushPendingDraft() {
+    if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
+    if (pendingDraft) {
+      writeDraft(pendingDraft.k, pendingDraft.val);
+      pendingDraft = null;
+    }
+  }
   $effect(() => {
     const k = key;
     if (k === draftKey) return;
+    flushPendingDraft();
     draftKey = k;
     try { text = localStorage.getItem(DRAFT + k) ?? ""; } catch { text = ""; }
     shown = PAGE;
     stick = true;
     void tick().then(() => { autosize(); scrollBottom(); });
   });
-  function saveDraftNow() {
+  function saveDraftNow(k = key, val = text) {
     if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
-    try { if (text) localStorage.setItem(DRAFT + key, text); else localStorage.removeItem(DRAFT + key); } catch { /* ignore */ }
+    pendingDraft = null;
+    writeDraft(k, val);
   }
   // 打字时节流写 localStorage（同步 IO，长草稿每键都写会卡）
-  let draftTimer: ReturnType<typeof setTimeout> | null = null;
   function saveDraft() {
+    const snapK = key, snapVal = text;
+    pendingDraft = { k: snapK, val: snapVal };
     if (draftTimer) clearTimeout(draftTimer);
-    draftTimer = setTimeout(saveDraftNow, 400);
+    draftTimer = setTimeout(() => {
+      draftTimer = null;
+      pendingDraft = null;
+      writeDraft(snapK, snapVal);
+    }, 400);
   }
+  $effect(() => () => {
+    flushPendingDraft();
+    if (sizeRaf) { cancelAnimationFrame(sizeRaf); sizeRaf = 0; }
+  });
 
   function scrollBottom() { if (listEl) listEl.scrollTop = listEl.scrollHeight; }
   function onScroll() {
@@ -108,15 +133,19 @@
 
   async function send() {
     const t = text.trim();
+    const sendKey = key;
     if (!t || sending || chat?.running) return;
     sending = true;
     stick = true;
     text = "";
-    saveDraftNow();
+    saveDraftNow(sendKey, "");
     await tick();
     autosize();
     const ok = await sendMessage(t);
-    if (!ok) { text = t; saveDraftNow(); await tick(); autosize(); }
+    if (!ok) {
+      if (key === sendKey) { text = t; saveDraftNow(sendKey, t); await tick(); autosize(); }
+      else writeDraft(sendKey, t);
+    }
     sending = false;
   }
 
@@ -204,7 +233,7 @@
         placeholder={ctx ? `给 ${agentName} 发消息${coarse ? "" : "（Enter 发送，Shift+Enter 换行）"}` : "请先选择上下文"}
         disabled={!ctx || !ui.agent}
         oninput={() => { autosize(); saveDraft(); }}
-        onblur={saveDraftNow}
+        onblur={() => saveDraftNow()}
         onkeydown={onKey}
       ></textarea>
       {#if chat?.running}

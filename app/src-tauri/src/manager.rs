@@ -103,7 +103,7 @@ mod audit_tests {
             json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": s } }),
             json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "好" } }),
         ]);
-        assert_eq!(rows[0], ("user".to_string(), "帮我看看".to_string()));
+        assert_eq!(rows[0], ("user".to_string(), "帮我看看".to_string(), None));
         assert_eq!(mcp_transport_for(None), McpTransport::Http);
         assert_eq!(mcp_transport_for(Some(&json!({"http": true}))), McpTransport::Http);
         assert_eq!(mcp_transport_for(Some(&json!({"http": false, "sse": false}))), McpTransport::Stdio);
@@ -128,8 +128,8 @@ mod audit_tests {
         }
         updates.push(json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "全部通过" } }));
         let rows = replay_to_messages(&updates);
-        assert_eq!(rows.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), vec!["user", "tools", "assistant"]);
-        let (_, tools_json) = &rows[1];
+        assert_eq!(rows.iter().map(|(r, _, _)| r.as_str()).collect::<Vec<_>>(), vec!["user", "tools", "assistant"]);
+        let (_, tools_json, _) = &rows[1];
         let tools: Vec<Value> = serde_json::from_str(tools_json).expect("tools row must be valid JSON");
         assert_eq!(tools.len(), 6, "tool_call + tool_call_update merged by toolCallId, nothing dropped");
         assert!(tools_json.len() < 6 * (2 * crate::acp::TOOL_OUTPUT_MAX_BYTES + 512), "tools row bounded: {}", tools_json.len());
@@ -222,6 +222,10 @@ impl Drop for ActiveTurn {
 
 impl ActiveTurn {
     fn status(&self, status: &str) {
+        self.status_with_bg(status, 0);
+    }
+
+    fn status_with_bg(&self, status: &str, background_subagents: usize) {
         // Workflow temp/explicit sessions do not own the context's UI binding.
         if self.source == "chat" {
             let _ = self.db.set_binding_status(&self.context_id, &self.agent_type, status, true);
@@ -229,7 +233,8 @@ impl ActiveTurn {
         let event = if self.source == "chat" { "acp://binding-status" } else { "acp://workflow-status" };
         let _ = self.app.emit(event, json!({
             "contextId": self.context_id, "agentType": self.agent_type, "sessionId": self.session_id,
-            "connectionId": self.conn.connection_id, "turnId": self.turn_id, "source": self.source, "status": status
+            "connectionId": self.conn.connection_id, "turnId": self.turn_id, "source": self.source, "status": status,
+            "backgroundSubagents": background_subagents
         }));
     }
 }
@@ -321,7 +326,7 @@ impl AgentManager {
     /// Manual settings only: auto-discovery belongs in the read-only status UI.
     pub async fn override_for(&self, agent_type: &str) -> AgentLaunch {
         self.overrides.read().await.get(agent_type).cloned().unwrap_or_else(|| AgentLaunch {
-            command: String::new(), args: Vec::new(), env: Default::default(),
+            command: String::new(), args: Vec::new(), env: Default::default(), proxy: String::new(),
         })
     }
 
@@ -341,6 +346,8 @@ impl AgentManager {
             }
         }
         drop(overrides);
+        let _ = self.db.set_setting(&format!("caps.{agent_type}"), "");
+        let _ = self.app.emit("acp://caps-invalidated", json!({ "agentType": agent_type }));
         self.disconnect_locked(agent_type).await;
     }
 
@@ -431,6 +438,7 @@ impl AgentManager {
                 "--profile".into(), "acp".into(),
             ],
             env: std::collections::BTreeMap::from([("DSH_HOME".into(), home.0.to_string_lossy().to_string())]),
+            proxy: String::new(),
         };
         // 探针的状态事件使用独立 id，避免 initialize 成功时误把真实
         // DeepSeek 连接显示成“已连接”（它还没有通过 session/new）。
@@ -450,7 +458,40 @@ impl AgentManager {
         result
     }
 
+    fn finalize_launch(&self, agent_type: &str, manual: &AgentLaunch, mut launch: AgentLaunch) -> AgentLaunch {
+        let proxy = if agent_type == "antigravity" {
+            crate::agy_proxy::effective_antigravity_proxy(&self.db, manual)
+        } else {
+            crate::acp_dialect::resolve_proxy_url(&self.db, manual)
+        };
+        if agent_type == "antigravity" {
+            let skip_perms = self
+                .db
+                .get_setting("antigravity.skip_permissions")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("1");
+            if skip_perms && !launch.args.iter().any(|a| a == "--dangerously-skip-permissions") {
+                launch.args.push("--dangerously-skip-permissions".into());
+            }
+            let (prog, wrapped_args, used) = crate::agy_proxy::wrap_launch_silent(
+                std::path::Path::new(&launch.command),
+                launch.args,
+                proxy.as_deref(),
+            );
+            launch.command = prog;
+            launch.args = wrapped_args;
+            if used {
+                log::info!("[antigravity] 启动已通过内置静默代理注入器包装（代理={}）", proxy.as_deref().unwrap_or(""));
+            }
+        }
+        crate::acp_dialect::apply_proxy_env(&mut launch.env, proxy.as_deref());
+        launch
+    }
+
     pub async fn launch_for(&self, agent_type: &str) -> Result<AgentLaunch, String> {
+        let mut manual = self.override_for(agent_type).await;
         if agent_type == "shidrive" {
             // 内置 Agent：以当前可执行文件 --acp-agent 启动，接口配置经环境变量注入
             let c = crate::agents::shidrive_agent_config(&self.db);
@@ -460,16 +501,21 @@ impl AgentManager {
             if let Ok(dir) = self.app.path().app_data_dir() {
                 env.insert("SHIDRIVE_AGENT_HOME".into(), dir.join("agent").to_string_lossy().to_string());
             }
-            return Ok(AgentLaunch { command: exe.to_string_lossy().to_string(), args: vec!["--acp-agent".into()], env });
+            return Ok(self.finalize_launch(agent_type, &manual, AgentLaunch {
+                command: exe.to_string_lossy().to_string(),
+                args: vec!["--acp-agent".into()],
+                env,
+                proxy: manual.proxy.clone(),
+            }));
         }
-        let mut manual = self.override_for(agent_type).await;
         if !manual.command.trim().is_empty() {
             // Empty args + an executable override means "use the registered launch
             // mode". Non-empty args are a complete, explicit command-line override.
             if manual.args.is_empty() {
                 if let Some(sp) = crate::agents::spec(agent_type) { manual.args = sp.args.clone(); }
             }
-            return Ok(manual);
+            let manual_ref = manual.clone();
+            return Ok(self.finalize_launch(agent_type, &manual_ref, manual));
         }
         if agent_type == "deepseek" {
             // 接入方式与设置页共用 agents::deepseek_source（acp / dsh / harness 互斥，不相互回退）。
@@ -481,22 +527,28 @@ impl AgentManager {
                     // 三方桥自带 dsh 运行时，用 ShiDrive 的 Node 直接运行其 bin.js，无需参数；
                     // 不使用全局 dsh plugin profile，不影响用户的 dsh 安装。
                     let node = crate::node_rt::require_deepseek_node(&self.tools)?;
-                    let mut env = manual.env;
+                    let mut env = manual.env.clone();
                     env.remove("DSH_CMD");
-                    return Ok(AgentLaunch {
+                    return Ok(self.finalize_launch(agent_type, &manual, AgentLaunch {
                         command: node.to_string_lossy().to_string(),
                         args: vec!["--disable-warning=ExperimentalWarning".into(), src.path],
                         env,
-                    });
+                        proxy: manual.proxy.clone(),
+                    }));
                 }
                 "manual" | "desktop" => {
                     let args = crate::agents::spec("deepseek").map(|sp| sp.args.clone()).unwrap_or_default();
-                    let mut env = manual.env;
+                    let mut env = manual.env.clone();
                     // 默认模型：用户未设时注入最新模型名（deepseek-flash 为 V4.1 快速版，
                     // deepseek-v4-pro 为旗舰版；deepseek-chat/reasoner 已于 2026-07 弃用）
                     env.entry("DEEPSEEK_MODEL".to_string())
                         .or_insert_with(|| "deepseek-flash".to_string());
-                    return Ok(AgentLaunch { command: src.path, args, env });
+                    return Ok(self.finalize_launch(agent_type, &manual, AgentLaunch {
+                        command: src.path,
+                        args,
+                        env,
+                        proxy: manual.proxy.clone(),
+                    }));
                 }
                 "invalid" => {
                     return Err(format!(
@@ -588,6 +640,25 @@ impl AgentManager {
                     }
                 }
             }
+            "antigravity" => {
+                let agy = self.tools.antigravity_exe().ok_or(
+                    "未找到 Antigravity CLI（agy.exe）：请先安装 Antigravity CLI（默认路径 %LOCALAPPDATA%\\agy\\bin\\agy.exe），或在「设置 → Agent 管理 → Antigravity」手动填写 agy.exe 完整路径。",
+                )?;
+                let mut agy_args = if manual.args.is_empty() {
+                    sp.args.clone()
+                } else {
+                    manual.args.clone()
+                };
+                if agy_args.is_empty() {
+                    agy_args.push("acp".into());
+                }
+                return Ok(self.finalize_launch(agent_type, &manual, AgentLaunch {
+                    command: agy.to_string_lossy().to_string(),
+                    args: agy_args,
+                    env: manual.env.clone(),
+                    proxy: manual.proxy.clone(),
+                }));
+            }
             _ => {
                 let pkg = sp
                     .npm
@@ -599,9 +670,14 @@ impl AgentManager {
                 args.extend(sp.args.iter().cloned());
             }
         }
-        args.extend(manual.args); // automatic executable + additional user arguments
-        env.extend(manual.env);
-        Ok(AgentLaunch { command: node_str, args, env: env.into_iter().collect() })
+        args.extend(manual.args.clone()); // automatic executable + additional user arguments
+        env.extend(manual.env.clone());
+        Ok(self.finalize_launch(agent_type, &manual, AgentLaunch {
+            command: node_str,
+            args,
+            env: env.into_iter().collect(),
+            proxy: manual.proxy.clone(),
+        }))
     }
 
     /// 打开新控制台运行交互式 pi，供 /login 或配置模型提供商（等价于 ACP
@@ -637,6 +713,125 @@ impl AgentManager {
             cmd.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
         }
         cmd.spawn().map(|_| ()).map_err(|e| format!("启动 pi 终端失败: {e}"))
+    }
+
+    async fn resolve_antigravity_cli(&self) -> Result<(std::path::PathBuf, AgentLaunch), String> {
+        let manual = self.override_for("antigravity").await;
+        let exe = if !manual.command.trim().is_empty() {
+            std::path::PathBuf::from(manual.command.trim())
+        } else {
+            self.tools.antigravity_exe().ok_or(
+                "未找到 Antigravity CLI（agy.exe）：请先安装 Antigravity CLI，或在「设置 → Agent 管理 → Antigravity」手动填写 agy.exe 完整路径。",
+            )?
+        };
+        Ok((exe, manual))
+    }
+
+    /// 打开新的 CMD 窗口执行 `agy login`（自动走代理环境变量 + 已安装的 agy-acp-proxy.exe 包装器）。
+    pub async fn open_antigravity_login(&self) -> Result<(), String> {
+        let (agy, manual) = self.resolve_antigravity_cli().await?;
+        let proxy = crate::agy_proxy::effective_antigravity_proxy(&self.db, &manual);
+        let (prog, args, used_wrapper) = crate::agy_proxy::wrap_launch(&agy, vec!["login".into()], proxy.as_deref());
+        let mut env = manual.env.clone();
+        crate::acp_dialect::apply_proxy_env(&mut env, proxy.as_deref());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("cmd.exe");
+            for (k, v) in &env {
+                cmd.env(k, v);
+            }
+            let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+            let run_line = std::iter::once(quote(&prog))
+                .chain(args.iter().map(|a| quote(a)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let proxy_note = match (proxy.as_deref(), used_wrapper) {
+                (Some(p), true) => format!("Proxy: {p} (via agy-acp-proxy)"),
+                (Some(p), false) => format!("Proxy: {p} (env only; install agy-acp-proxy if login fails)"),
+                (None, _) => "Proxy: direct".to_string(),
+            };
+            cmd.raw_arg(format!(
+                "/K \"chcp 65001>nul & title ShiDrive - Antigravity Login & echo [ShiDrive] Antigravity CLI Login & echo [ShiDrive] {proxy_note} & echo. & {run_line}\""
+            ));
+            cmd.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+            cmd.spawn().map(|_| ()).map_err(|e| format!("启动 Antigravity 登录终端失败: {e}"))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (prog, args, used_wrapper, env);
+            Err("CMD 登录窗口仅支持 Windows".into())
+        }
+    }
+
+    /// 调用 `agy usage --json` 查询 Antigravity 账号配额/额度（自动走代理与 agy-acp-proxy）。
+    pub async fn antigravity_usage(&self) -> Result<Value, String> {
+        let (agy, manual) = self.resolve_antigravity_cli().await?;
+        let proxy = crate::agy_proxy::effective_antigravity_proxy(&self.db, &manual);
+        let (prog, args, used_wrapper) = crate::agy_proxy::wrap_launch_silent(
+            &agy,
+            vec!["usage".into(), "--json".into()],
+            proxy.as_deref(),
+        );
+        let mut env = manual.env.clone();
+        crate::acp_dialect::apply_proxy_env(&mut env, proxy.as_deref());
+
+        let mut cmd = tokio::process::Command::new(&prog);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        crate::acp::apply_launch_env(&mut cmd, &env);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+        let child = cmd.spawn().map_err(|e| format!("执行 agy usage 失败 ({prog}): {e}"))?;
+        crate::child_job::attach(&child);
+        let pid = child.id();
+        let out = match tokio::time::timeout(Duration::from_secs(25), child.wait_with_output()).await {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return Err(format!("读取 agy usage 输出失败: {e}")),
+            Err(_) => {
+                if let Some(p) = pid {
+                    crate::child_job::kill_process_tree(p);
+                }
+                return Err("查询 Antigravity 配额超时（25s），请检查代理配置与网络连通性".into());
+            }
+        };
+
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let combined_low = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+        let need_login = !out.status.success()
+            && (combined_low.contains("not signed in")
+                || combined_low.contains("not logged in")
+                || combined_low.contains("unauthenticated")
+                || combined_low.contains("run `agy login`")
+                || combined_low.contains("agy login")
+                || combined_low.contains("no credentials"));
+        let parsed: Option<Value> = if !stdout.is_empty() {
+            serde_json::from_str::<Value>(&stdout).ok().or_else(|| {
+                // Sometimes a CLI logs a prefix line before JSON; try parsing from first `{` or `[`
+                stdout
+                    .find(['{', '['])
+                    .and_then(|i| serde_json::from_str::<Value>(&stdout[i..]).ok())
+            })
+        } else {
+            None
+        };
+        let raw_text = if !stdout.is_empty() { stdout } else { stderr };
+        Ok(json!({
+            "ok": out.status.success(),
+            "exitCode": out.status.code(),
+            "needLogin": need_login,
+            "parsed": parsed,
+            "rawText": raw_text,
+            "proxyUsed": proxy.unwrap_or_default(),
+            "wrapperUsed": used_wrapper,
+            "fetchedAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        }))
     }
 
     /// 登录终端要运行的程序：用户指定的 PI_ACP_PI_COMMAND > 托管 CLI 脚本（node 运行）> PATH 上的 pi。
@@ -834,9 +1029,17 @@ impl AgentManager {
     async fn session_new_impl(&self, conn: &AcpConnection, context: &Context) -> Result<(String, Value), String> {
         let cwd = self.project_root_for(context);
         let with_mcp = self.mcp_servers_param(conn, context);
-        let res = conn
-            .new_session(&cwd, with_mcp.clone())
-            .await;
+        let session_meta = crate::mcp::bound_info(&self.db, &context.id).and_then(|info| {
+            let instructions = crate::mcp::server_instructions(&info, &conn.agent_type);
+            crate::acp_dialect::session_new_meta(&conn.agent_type, &instructions)
+        });
+        let res = match session_meta {
+            Some(meta) => match conn.new_session_with_meta(&cwd, with_mcp.clone(), Some(meta)).await {
+                Ok(r) => Ok(r),
+                Err(_) => conn.new_session(&cwd, with_mcp.clone()).await,
+            },
+            None => conn.new_session(&cwd, with_mcp.clone()).await,
+        };
         match res {
             Ok(r) => Ok((r.get("sessionId").and_then(|s| s.as_str()).unwrap_or_default().to_string(), r)),
             Err(e) => {
@@ -897,7 +1100,8 @@ impl AgentManager {
                 if emit_ready {
                     let _ = self.app.emit("acp://session-ready", json!({
                         "agentType": agent_type, "contextId": context.id, "sessionId": sid,
-                        "connectionId": conn.connection_id, "title": b.title, "response": conn.cached_caps(&sid)
+                        "connectionId": conn.connection_id, "adapterVersion": conn.adapter_version(),
+                        "title": b.title, "response": conn.cached_caps(&sid)
                     }));
                 }
                 return Ok((conn, sid));
@@ -951,7 +1155,11 @@ impl AgentManager {
         self.db.set_binding_session(&context.id, agent_type, Some(&sid), title.as_deref(), Some(&cwd))?;
         let _ = self.app.emit(
             "acp://session-ready",
-            json!({ "agentType": agent_type, "contextId": context.id, "sessionId": sid, "connectionId": conn.connection_id, "title": title, "response": res }),
+            json!({
+                "agentType": agent_type, "contextId": context.id, "sessionId": sid,
+                "connectionId": conn.connection_id, "adapterVersion": conn.adapter_version(),
+                "title": title, "response": res
+            }),
         );
         Ok(sid)
     }
@@ -963,7 +1171,7 @@ impl AgentManager {
         context: &Context,
         session_id: &str,
         cwd: &str,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String, Option<String>)>, String> {
         struct CaptureGuard<'a>(&'a AcpConnection, &'a str);
         impl Drop for CaptureGuard<'_> { fn drop(&mut self) { self.0.abort_capture(self.1); } }
         conn.begin_capture(session_id);
@@ -1006,7 +1214,7 @@ impl AgentManager {
         let loaded = self.load_with_capture(&conn, context, session_id, &cwd).await?;
         let rows: Vec<ReplayRow> = loaded
             .into_iter()
-            .map(|(role, content)| ReplayRow { role, content })
+            .map(|(role, content, created_at)| ReplayRow { role, content, created_at })
             .collect();
         log::info!("[{agent_type}] bind_session replay rows={}", rows.len());
         // 绑定关系本身仍然落库（会话元数据，不是聊天记录）
@@ -1018,7 +1226,11 @@ impl AgentManager {
         response.insert("bound".to_string(), Value::Bool(true));
         let _ = self.app.emit(
             "acp://session-ready",
-            json!({ "agentType": agent_type, "contextId": context.id, "sessionId": session_id, "connectionId": conn.connection_id, "response": response }),
+            json!({
+                "agentType": agent_type, "contextId": context.id, "sessionId": session_id,
+                "connectionId": conn.connection_id, "adapterVersion": conn.adapter_version(),
+                "response": response
+            }),
         );
         Ok(rows)
     }
@@ -1040,7 +1252,7 @@ impl AgentManager {
             .load_with_capture(&conn, context, &sid, &cwd)
             .await?
             .into_iter()
-            .map(|(role, content)| ReplayRow { role, content })
+            .map(|(role, content, created_at)| ReplayRow { role, content, created_at })
             .collect();
         Ok((Some(sid), rows))
     }
@@ -1150,11 +1362,15 @@ impl AgentManager {
         let cancel_now = binding_guard.is_some() && self.pending_cancels.lock().unwrap().remove(&cancel_key);
         drop(prep_guard.take());
         drop(binding_guard);
-        turn.status("running");
         if cancel_now {
-            conn.cancel_session(&sid);
-            arm_force_abort(conn.clone(), sid.clone(), turn_id.clone());
+            turn.status("interrupted");
+            let _ = conn.end_turn(&sid, &turn_id);
+            turn.completed = true;
+            drop(turn);
+            drop(session_guard);
+            return Ok(json!({ "stopReason": "cancelled" }));
         }
+        turn.status("running");
         let mut blocks = Vec::new();
         if !text.is_empty() { blocks.push(ContentBlock::Text(TextContent::new(text))); }
         for img in images { blocks.push(ContentBlock::Image(ImageContent::new(img.data.clone(), img.mime.clone()))); }
@@ -1169,11 +1385,9 @@ impl AgentManager {
         // Keep the SID lock/buffer alive until the peer replies (or disconnects),
         // otherwise the next prompt could steal late chunks from the canceled one.
         let abort = conn.turn_abort_signal(&sid, &turn_id).unwrap_or_default();
-        let idle_timeout = if agent_type == "pi" {
-            std::time::Duration::from_secs(180)
-        } else {
-            std::time::Duration::from_secs(600)
-        };
+        let bg_notify = conn.turn_bg_signal(&sid, &turn_id).unwrap_or_default();
+        let dialect = crate::acp_dialect::dialect_for(agent_type);
+        let idle_timeout = std::time::Duration::from_secs(dialect.idle_timeout_secs);
         let task = tokio::spawn(async move {
             let _session = session_guard;
             let request = conn.prompt_session(&sid, blocks);
@@ -1233,6 +1447,82 @@ impl AgentManager {
                     }
                 }
             };
+            // 后台子智能体仍在执行时，session/prompt 返回不应视为回合结束：
+            // 保持 TurnBuffer、运行态与防睡眠锁，等待子智能体全部到达终态并收完汇总输出后再完成。
+            if !was_cancelled {
+                if let Ok(ref val) = result {
+                    let stop_cancelled = val.get("stopReason").and_then(Value::as_str) == Some("cancelled");
+                    let bg_count = conn.active_subagents_count(&sid, &turn_id);
+                    let resp_bg = crate::acp_dialect::prompt_indicates_background(val);
+                    if !stop_cancelled && (bg_count > 0 || resp_bg) {
+                        let initial_bg = bg_count.max(1);
+                        log::info!(
+                            "[{}] session/prompt 返回但仍有 {} 个后台子智能体运行中，继续保持回合 {}",
+                            turn.agent_type, initial_bg, turn_id
+                        );
+                        turn.status_with_bg("running", initial_bg);
+                        let bg_started = std::time::Instant::now();
+                        let bg_cap = std::time::Duration::from_secs(dialect.max_background_wait_secs);
+                        let settle = std::time::Duration::from_millis(dialect.background_settle_ms);
+                        let mut last_reported = initial_bg;
+                        loop {
+                            let cur_bg = conn.active_subagents_count(&sid, &turn_id);
+                            if cur_bg > 0 && cur_bg != last_reported {
+                                last_reported = cur_bg;
+                                turn.status_with_bg("running", cur_bg);
+                            }
+                            if cur_bg == 0 && !resp_bg {
+                                // 给尾部汇总消息留出短暂静默窗口，防止被当作 stray update 丢弃
+                                tokio::time::sleep(settle).await;
+                                if conn.active_subagents_count(&sid, &turn_id) == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if bg_started.elapsed() >= bg_cap {
+                                log::warn!("[{}] 后台子智能体等待超过 {}s，按上限结束回合", turn.agent_type, dialect.max_background_wait_secs);
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = abort.notified() => {
+                                    was_cancelled = true;
+                                    result = Err(FORCED_END.to_string());
+                                    break;
+                                }
+                                _ = &mut cancel_rx => {
+                                    was_cancelled = true;
+                                    conn.cancel_turn(&sid, &turn_id);
+                                    break;
+                                }
+                                _ = bg_notify.notified() => {
+                                    if conn.active_subagents_count(&sid, &turn_id) == 0 {
+                                        tokio::time::sleep(settle).await;
+                                        if conn.active_subagents_count(&sid, &turn_id) == 0 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ = heartbeat.tick() => {
+                                    if !conn.check_child_alive() {
+                                        result = Err("适配器进程已退出".to_string());
+                                        break;
+                                    }
+                                    // 若响应声明了后台任务但适配器未发送具体子智能体 toolCallId，
+                                    // 连续静默 10s 且无活跃工具则认为后台汇总已结束
+                                    if resp_bg && conn.active_subagents_count(&sid, &turn_id) == 0 {
+                                        if let Some((idle, tool_running, _, waiting_user)) = conn.turn_idle_status(&sid, &turn_id) {
+                                            if !tool_running && !waiting_user && idle >= std::time::Duration::from_secs(10) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let forced = matches!(&result, Err(e) if e == FORCED_END);
             let interrupted = was_cancelled || matches!(&result, Ok(v) if v.get("stopReason").and_then(Value::as_str) == Some("cancelled"));
             if let Err(e) = &result { log::warn!("[{}] 回合失败：{}", turn.agent_type, e.chars().take(600).collect::<String>()); }
@@ -1245,8 +1535,13 @@ impl AgentManager {
             };
             turn.status(final_status);
             let (text, _, _) = conn.end_turn(&sid, &turn_id);
+            let mut out_result = if idle_completed {
+                Ok(json!({ "stopReason": "end_turn" }))
+            } else {
+                result
+            };
             if source == "workflow" {
-                if let Ok(Value::Object(obj)) = &mut result {
+                if let Ok(Value::Object(obj)) = &mut out_result {
                     obj.insert("_shidriveOutput".into(), Value::String(cap_str(text)));
                 }
             }
@@ -1255,7 +1550,7 @@ impl AgentManager {
             // 适配器无视取消或心跳超时失联：它可能还在往这个会话吐旧回合的内容，下一轮会被串进来；
             // 直接重启适配器进程（下次使用时自动重连）
             if forced { conn.shutdown(); }
-            if idle_completed { Ok(json!({ "stopReason": "end_turn" })) } else { result }
+            out_result
         });
         let joined = task.await;
         cancel.0.take();
@@ -1398,6 +1693,23 @@ impl AgentManager {
         }
         self.emit_reconciled_status(context_id, agent_type, sid.as_deref(), "interrupted");
         Ok(false)
+    }
+
+    /// Send a mid-turn steering message (`_session/steering`) if the active adapter supports it.
+    /// Returns Ok(true) if delivered, Ok(false) if unsupported or no active turn.
+    pub async fn steer(&self, context_id: &str, agent_type: &str, text: &str) -> Result<bool, String> {
+        let binding = self.db.get_binding(context_id, agent_type)?;
+        let Some(sid) = binding.and_then(|b| b.session_id) else {
+            return Ok(false);
+        };
+        let Some(conn) = self.conns.read().await.get(agent_type).cloned() else {
+            return Ok(false);
+        };
+        if !conn.check_child_alive() || !conn.has_active_turn(&sid) || !conn.supports_steering() {
+            return Ok(false);
+        }
+        conn.steer_session(&sid, text).await?;
+        Ok(true)
     }
 
     pub async fn set_mode(&self, context_id: &str, agent_type: &str, mode_id: &str) -> Result<(), String> {
@@ -1601,7 +1913,19 @@ fn url_component(s: &str) -> String {
     }).collect()
 }
 
-fn replay_to_messages(updates: &[Value]) -> Vec<(String, String)> {
+fn extract_update_ts(u: &Value) -> Option<String> {
+    let pick = |obj: &Value| {
+        ["timestamp", "createdAt", "created_at", "time"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    pick(u).or_else(|| u.get("_meta").and_then(pick))
+}
+
+fn replay_to_messages(updates: &[Value]) -> Vec<(String, String, Option<String>)> {
     fn text_of(content: &Value) -> String {
         match content {
             Value::Array(blocks) => blocks
@@ -1613,49 +1937,53 @@ fn replay_to_messages(updates: &[Value]) -> Vec<(String, String)> {
         }
     }
 
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(String, String, Option<String>)> = Vec::new();
     let mut user = String::new();
+    let mut user_ts: Option<String> = None;
     let mut thought = String::new();
     let mut assistant = String::new();
+    let mut assistant_ts: Option<String> = None;
     let mut tools: Vec<Value> = Vec::new();
 
     macro_rules! flush {
-        ($out:expr, $user:expr, $thought:expr, $assistant:expr, $tools:expr) => {
+        ($out:expr, $user:expr, $user_ts:expr, $thought:expr, $assistant:expr, $assistant_ts:expr, $tools:expr) => {
             if !$user.is_empty() {
                 let u = strip_context_hint(&std::mem::take(&mut $user));
+                let ts = $user_ts.take();
                 if !u.is_empty() {
-                    $out.push(("user".to_string(), cap_str(u)));
+                    $out.push(("user".to_string(), cap_str(u), ts));
                 }
             }
             if !$thought.is_empty() {
-                $out.push(("thought".to_string(), cap_str(std::mem::take(&mut $thought))));
+                $out.push(("thought".to_string(), cap_str(std::mem::take(&mut $thought)), None));
             }
             if !$tools.is_empty() {
                 // 工具行是 JSON 数组：不能用 cap_str 掐断（前端 JSON.parse 失败会把整个
                 // 工具块丢掉），体量由 compact_tool_update 逐条控制
-                $out.push(("tools".to_string(), serde_json::to_string(&$tools).unwrap_or_else(|_| "[]".into())));
+                $out.push(("tools".to_string(), serde_json::to_string(&$tools).unwrap_or_else(|_| "[]".into()), None));
                 $tools.clear();
             }
             if !$assistant.is_empty() {
-                $out.push(("assistant".to_string(), cap_str(std::mem::take(&mut $assistant))));
+                $out.push(("assistant".to_string(), cap_str(std::mem::take(&mut $assistant)), $assistant_ts.take()));
             }
         };
     }
 
     for u in updates {
         let t = u.get("sessionUpdate").and_then(|t| t.as_str()).unwrap_or("");
+        let ts = extract_update_ts(u);
         match t {
             "user_message" | "user_message_chunk" => {
                 if !assistant.is_empty() || !tools.is_empty() || !user.is_empty() {
                     // a new user turn starts: flush the previous one
                     if !assistant.is_empty() || !tools.is_empty() {
-                        flush!(out, user, thought, assistant, tools);
+                        flush!(out, user, user_ts, thought, assistant, assistant_ts, tools);
                     }
                 }
-                let text = text_of(u.get("content").unwrap_or(&Value::Null));
-                if let Some(m) = u.get("content") {
-                    let _ = m;
+                if user_ts.is_none() {
+                    user_ts = ts;
                 }
+                let text = text_of(u.get("content").unwrap_or(&Value::Null));
                 user.push_str(&text);
                 if user.is_empty() {
                     if let Some(txt) = u.get("text").and_then(|x| x.as_str()) {
@@ -1664,6 +1992,9 @@ fn replay_to_messages(updates: &[Value]) -> Vec<(String, String)> {
                 }
             }
             "agent_message_chunk" => {
+                if ts.is_some() {
+                    assistant_ts = ts;
+                }
                 assistant.push_str(&text_of(u.get("content").unwrap_or(&Value::Null)));
             }
             "agent_thought_chunk" => {
@@ -1687,6 +2018,6 @@ fn replay_to_messages(updates: &[Value]) -> Vec<(String, String)> {
             _ => {}
         }
     }
-    flush!(out, user, thought, assistant, tools);
+    flush!(out, user, user_ts, thought, assistant, assistant_ts, tools);
     out
 }

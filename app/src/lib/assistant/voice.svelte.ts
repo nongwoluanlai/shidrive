@@ -408,7 +408,12 @@ async function pump() {
       played = true;
       vc.subtitle = clip.show;
       vc.subRev++;
-      await ("text" in clip ? speakSystem(clip.text, v.lang) : playPcm(clip));
+      try {
+        await ("text" in clip ? speakSystem(clip.text, v.lang) : playPcm(clip));
+      } catch {
+        // 锁屏释放音频或 AudioContext 被关闭时安全中止当前句
+        if (my !== gen) break;
+      }
     }
   } finally {
     if (my === gen) {
@@ -565,10 +570,19 @@ export async function captureSpeech(maxSeconds: number, idleSeconds = 8): Promis
   } catch (e) {
     throw new Error(`${t("无法使用麦克风")}：${e instanceof Error ? e.message : e}`);
   }
+  if (screenLocked) {
+    stream.getTracks().forEach((tr) => tr.stop());
+    return null;
+  }
   const ac = new AudioContext();
   // 隐藏窗口里新建的 AudioContext 常处于 suspended（onaudioprocess 永远不来）：先尝试恢复，
   // 恢复不了靠下面的看门狗兜底，绝不能让录音悬死
   if (ac.state === "suspended") await Promise.race([ac.resume().catch(() => {}), sleep(600)]);
+  if (screenLocked) {
+    stream.getTracks().forEach((tr) => tr.stop());
+    void ac.close();
+    return null;
+  }
   const source = ac.createMediaStreamSource(stream);
   const proc = ac.createScriptProcessor(4096, 1, 1);
   const mute = ac.createGain();

@@ -62,6 +62,9 @@ pub(crate) struct Config {
     pub desktop: bool,
     /// 模型支持读图（截图、desktop_read_image 以 OpenAI image_url 发送）
     pub vision: bool,
+    /// 新建会话默认是否开启询问模式（false = 自动执行，true = 询问确认）。
+    /// 由主程序按「用户是否明确关闭」写入环境变量；未设置时主程序按 true 传，保持升级前行为。
+    pub ask_mode: bool,
     /// 使驾主程序进程号：操作电脑时把它的窗口最小化
     pub host_pid: u32,
 }
@@ -86,8 +89,12 @@ impl Config {
             home,
             desktop: var("SHIDRIVE_AGENT_DESKTOP").is_some_and(|v| v == "1"),
             vision: var("SHIDRIVE_AGENT_VISION").map_or(true, |v| v != "0"),
+            ask_mode: var("SHIDRIVE_AGENT_ASK_MODE").is_some_and(|v| v == "1"),
             host_pid: var("SHIDRIVE_HOST_PID").and_then(|v| v.parse().ok()).unwrap_or(0),
         }
+    }
+    fn default_mode(&self) -> &'static str {
+        if self.ask_mode { "ask" } else { "auto" }
     }
     fn configured(&self) -> bool {
         !self.base_url.is_empty() && !self.model.is_empty()
@@ -137,6 +144,8 @@ struct SessionData {
     mode: String,
     #[serde(default)]
     model: String,
+    #[serde(default)]
+    reasoning_effort: String,
     #[serde(default)]
     messages: Vec<Value>,
 }
@@ -374,10 +383,26 @@ fn dispatch(sh: &Arc<Shared>, method: &str, p: &Value) -> RpcResult {
             let id = p.get("configId").or_else(|| p.get("configOptionId")).and_then(Value::as_str)
                 .unwrap_or(if method == "session/set_model" { "model" } else { "" });
             let value = p.get("value").or_else(|| p.get("modelId")).and_then(Value::as_str).unwrap_or_default().trim().to_string();
-            if id != "model" { return Err((-32602, format!("未知配置项：{id}"))); }
-            if value.is_empty() { return Err((-32602, "模型不能为空".into())); }
             let mut d = live.data.lock().unwrap();
-            d.model = value;
+            match id {
+                "model" => {
+                    if value.is_empty() { return Err((-32602, "模型不能为空".into())); }
+                    d.model = value;
+                }
+                "mode" => {
+                    if !["auto", "ask", "read"].contains(&value.as_str()) {
+                        return Err((-32602, format!("未知模式：{value}")));
+                    }
+                    d.mode = value;
+                }
+                "reasoning_effort" | "thinking" | "thought_level" => {
+                    if !["default", "low", "medium", "high", "off"].contains(&value.as_str()) {
+                        return Err((-32602, format!("未知思考等级：{value}")));
+                    }
+                    d.reasoning_effort = if value == "default" { String::new() } else { value };
+                }
+                _ => return Err((-32602, format!("未知配置项：{id}"))),
+            }
             let _ = save_session(&sh.cfg, &d);
             Ok(if method == "session/set_model" { json!({}) } else { json!({ "configOptions": config_options(&sh.cfg, &d) }) })
         }
@@ -396,9 +421,9 @@ fn need_live(sh: &Arc<Shared>, p: &Value) -> Result<Arc<Live>, (i64, String)> {
     Ok(l)
 }
 
-fn modes(d: &SessionData) -> Value {
+fn modes(cfg: &Config, d: &SessionData) -> Value {
     json!({
-        "currentModeId": if d.mode.is_empty() { "ask" } else { d.mode.as_str() },
+        "currentModeId": if d.mode.is_empty() { cfg.default_mode() } else { d.mode.as_str() },
         "availableModes": [
             { "id": "ask", "name": "询问", "description": "修改文件、执行命令前请求批准" },
             { "id": "auto", "name": "自动", "description": "工具调用自动执行，不再询问" },
@@ -409,10 +434,47 @@ fn modes(d: &SessionData) -> Value {
 
 fn config_options(cfg: &Config, d: &SessionData) -> Value {
     let mut list = cfg.model_list();
-    let cur = if d.model.is_empty() { cfg.model.clone() } else { d.model.clone() };
-    if !cur.is_empty() && !list.contains(&cur) { list.push(cur.clone()); }
-    let options: Vec<Value> = list.iter().map(|m| json!({ "value": m, "name": m })).collect();
-    json!([{ "id": "model", "name": "模型", "category": "model", "type": "select", "currentValue": cur, "options": options }])
+    let cur_model = if d.model.is_empty() { cfg.model.clone() } else { d.model.clone() };
+    if !cur_model.is_empty() && !list.contains(&cur_model) { list.push(cur_model.clone()); }
+    let model_opts: Vec<Value> = list.iter().map(|m| json!({ "value": m, "name": m })).collect();
+    let cur_mode = if d.mode.is_empty() { cfg.default_mode() } else { d.mode.as_str() };
+    let cur_effort = if d.reasoning_effort.is_empty() { "default" } else { d.reasoning_effort.as_str() };
+    json!([
+        {
+            "id": "model",
+            "name": "模型",
+            "category": "model",
+            "type": "select",
+            "currentValue": cur_model,
+            "options": model_opts
+        },
+        {
+            "id": "mode",
+            "name": "模式",
+            "category": "mode",
+            "type": "select",
+            "currentValue": cur_mode,
+            "options": [
+                { "value": "auto", "name": "自动执行" },
+                { "value": "ask", "name": "询问" },
+                { "value": "read", "name": "只读" }
+            ]
+        },
+        {
+            "id": "reasoning_effort",
+            "name": "思考等级",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": cur_effort,
+            "options": [
+                { "value": "default", "name": "默认" },
+                { "value": "low", "name": "低" },
+                { "value": "medium", "name": "中" },
+                { "value": "high", "name": "高" },
+                { "value": "off", "name": "关闭" }
+            ]
+        }
+    ])
 }
 
 fn make_live(d: SessionData, mcp_servers: &Value) -> Live {
@@ -493,10 +555,10 @@ fn session_new(sh: &Arc<Shared>, p: &Value) -> RpcResult {
     let d = SessionData {
         id: uuid::Uuid::new_v4().to_string(),
         cwd: trim_cwd(cwd),
-        created_at: now.clone(), updated_at: now, mode: "ask".into(), model: sh.cfg.model.clone(),
+        created_at: now.clone(), updated_at: now, mode: sh.cfg.default_mode().into(), model: sh.cfg.model.clone(),
         ..Default::default()
     };
-    let resp = json!({ "sessionId": d.id, "modes": modes(&d), "configOptions": config_options(&sh.cfg, &d) });
+    let resp = json!({ "sessionId": d.id, "modes": modes(&sh.cfg, &d), "configOptions": config_options(&sh.cfg, &d) });
     let id = d.id.clone();
     let live = Arc::new(make_live(d, &p["mcpServers"]));
     alog(format!("新会话 {id}：cwd={cwd}，MCP 工具 {} 个", live.mcp_tools.len()));
@@ -515,7 +577,7 @@ fn session_open(sh: &Arc<Shared>, p: &Value, replay: bool) -> RpcResult {
         d.cwd = trim_cwd(cwd);
     }
     if replay { replay_history(sh, &d); }
-    let resp = json!({ "modes": modes(&d), "configOptions": config_options(&sh.cfg, &d) });
+    let resp = json!({ "modes": modes(&sh.cfg, &d), "configOptions": config_options(&sh.cfg, &d) });
     let live = Arc::new(make_live(d, &p["mcpServers"]));
     alog(format!("{}会话 {sid}：MCP 工具 {} 个", if replay { "加载" } else { "恢复" }, live.mcp_tools.len()));
     sh.sessions.lock().unwrap().insert(sid, live);
@@ -560,11 +622,21 @@ fn replay_history(sh: &Arc<Shared>, d: &SessionData) {
         match m["role"].as_str().unwrap_or_default() {
             "user" => {
                 let text = m["_display"].as_str().map(str::to_string).unwrap_or_else(|| content_text(&m["content"]));
-                if !text.is_empty() { sh.update(&d.id, text_chunk("user_message_chunk", &text)); }
+                if !text.is_empty() {
+                    let mut u = text_chunk("user_message_chunk", &text);
+                    if let Some(ts) = m["_ts"].as_str().filter(|s| !s.is_empty()) {
+                        u["timestamp"] = json!(ts);
+                    }
+                    sh.update(&d.id, u);
+                }
             }
             "assistant" => {
                 if let Some(t) = m["content"].as_str().filter(|t| !t.is_empty()) {
-                    sh.update(&d.id, text_chunk("agent_message_chunk", t));
+                    let mut u = text_chunk("agent_message_chunk", t);
+                    if let Some(ts) = m["_ts"].as_str().filter(|s| !s.is_empty()) {
+                        u["timestamp"] = json!(ts);
+                    }
+                    sh.update(&d.id, u);
                 }
                 for tc in m["tool_calls"].as_array().into_iter().flatten() {
                     let id = tc["id"].as_str().unwrap_or_default();
@@ -643,6 +715,7 @@ fn session_prompt(sh: &Arc<Shared>, p: &Value) -> RpcResult {
         turn_start = d.messages.len();
         let mut m = user_msg;
         m["_display"] = json!(display);
+        m["_ts"] = json!(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
         d.messages.push(m);
         if d.title.is_empty() {
             let first = display.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("新会话");
@@ -750,10 +823,16 @@ struct Reply {
 fn run_turn(sh: &Arc<Shared>, live: &Arc<Live>, turn_start: usize, cancel: &AtomicBool) -> Result<&'static str, String> {
     for step in 0..sh.cfg.max_steps {
         if cancel.load(Ordering::SeqCst) { return Ok("cancelled"); }
-        let (mode, model, history, cwd) = {
+        let (mode, model, effort, history, cwd) = {
             let d = live.data.lock().unwrap();
             let model = if d.model.is_empty() { sh.cfg.model.clone() } else { d.model.clone() };
-            (if d.mode.is_empty() { "ask".to_string() } else { d.mode.clone() }, model, d.messages.clone(), d.cwd.clone())
+            (
+                if d.mode.is_empty() { sh.cfg.default_mode().to_string() } else { d.mode.clone() },
+                model,
+                d.reasoning_effort.clone(),
+                d.messages.clone(),
+                d.cwd.clone(),
+            )
         };
         let tools = tool_specs(&mode, live, &sh.cfg);
         let has_ctx = live.mcp_tools.iter().any(|t| t.tool.starts_with("context_"));
@@ -773,9 +852,21 @@ desktop_screenshot 截图看屏幕，desktop_mouse 按截图里的像素坐标�
         let has_img = all.iter().any(|m| m["content"].as_array().is_some_and(|a| a.iter().any(|p| p["type"] == "image_url")));
         let mut body = json!({ "model": model, "messages": all, "stream": true, "tools": tools });
         if let Some(t) = sh.cfg.temperature { body["temperature"] = json!(t); }
+        let mut sent_effort = false;
+        if !effort.is_empty() && effort != "default" && !NO_REASONING_EFFORT.load(Ordering::SeqCst) {
+            let api_effort = if effort == "off" { "none" } else { effort.as_str() };
+            body["reasoning_effort"] = json!(api_effort);
+            sent_effort = true;
+        }
         let sid = live.data.lock().unwrap().id.clone();
         let reply = match chat(sh, &sid, &body, cancel) {
             Ok(r) => r,
+            // 接口不支持 reasoning_effort 参数：本进程内自动降级并重试这一步
+            Err(e) if sent_effort && ["HTTP 400", "HTTP 422"].iter().any(|c| e.contains(c)) && !NO_REASONING_EFFORT.load(Ordering::SeqCst) => {
+                alog(format!("接口拒绝了 reasoning_effort 参数，自动降级为不传该字段：{}", cap(&e, 300)));
+                NO_REASONING_EFFORT.store(true, Ordering::SeqCst);
+                continue;
+            }
             // 带图请求被拒：多半是模型不支持图片输入，之后不再发图，重试这一步
             Err(e) if has_img && ["HTTP 400", "HTTP 413", "HTTP 415", "HTTP 422"].iter().any(|c| e.contains(c)) && !NO_VISION.load(Ordering::SeqCst) => {
                 alog(format!("接口拒绝了图片输入，改为不发图：{}", cap(&e, 300)));
@@ -811,6 +902,7 @@ desktop_screenshot 截图看屏幕，desktop_mouse 按截图里的像素坐标�
                     }).collect::<Vec<_>>());
                 }
                 if !reply.reasoning.is_empty() { m["_reasoning"] = json!(reply.reasoning); }
+                m["_ts"] = json!(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
                 d.messages.push(m);
             }
             d.updated_at = now_iso();
@@ -999,8 +1091,41 @@ enum Ev {
     Done(Result<(), (bool, String)>),
 }
 
-fn http_agent(read_secs: u64) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(read_secs)).build()
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or("");
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(h) = host_port.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+fn http_agent(read_secs: u64, target_url: &str) -> ureq::Agent {
+    let mut b = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(read_secs));
+    if !is_loopback_url(target_url) {
+        let proxy = std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("https_proxy"))
+            .or_else(|_| std::env::var("HTTP_PROXY"))
+            .or_else(|_| std::env::var("http_proxy"))
+            .or_else(|_| std::env::var("ALL_PROXY"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(url) = proxy {
+            if let Ok(p) = ureq::Proxy::new(&url) {
+                b = b.proxy(p);
+            }
+        }
+    }
+    b.build()
 }
 
 fn classify(e: ureq::Error) -> (bool, String) {
@@ -1039,7 +1164,7 @@ fn emit_delta(delta: &Value, tx: &mpsc::Sender<Ev>) -> bool {
 fn spawn_chat(url: String, key: String, body: String, tx: mpsc::Sender<Ev>) {
     std::thread::spawn(move || {
         let res = (|| -> Result<(), (bool, String)> {
-            let mut req = http_agent(300).post(&url)
+            let mut req = http_agent(300, &url).post(&url)
                 .set("Content-Type", "application/json")
                 .set("Accept", "text/event-stream, application/json");
             if !key.is_empty() { req = req.set("Authorization", &format!("Bearer {key}")); }
@@ -1148,6 +1273,8 @@ const READ_TOOLS: &[&str] = &["read_file", "list_dir", "search"];
 
 /// 接口拒绝过图片输入：本进程内不再发图
 static NO_VISION: AtomicBool = AtomicBool::new(false);
+/// 接口拒绝过 reasoning_effort：本进程内不再传该字段
+static NO_REASONING_EFFORT: AtomicBool = AtomicBool::new(false);
 fn vision_on(cfg: &Config) -> bool { cfg.desktop && cfg.vision && !NO_VISION.load(Ordering::SeqCst) }
 
 fn tool_specs(mode: &str, live: &Live, cfg: &Config) -> Vec<Value> {
@@ -1529,7 +1656,7 @@ impl McpClient {
         Ok(c)
     }
     fn post(&self, body: &Value, read_secs: u64) -> Result<(String, String), String> {
-        let mut req = http_agent(read_secs).post(&self.url)
+        let mut req = http_agent(read_secs, &self.url).post(&self.url)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream");
         for (k, v) in &self.headers { req = req.set(k, v); }
@@ -1643,7 +1770,7 @@ mod tests {
         let cfg = Config {
             base_url: base.into(), api_key: "k".into(), model: "m1".into(), models: vec!["m2".into()],
             max_steps: 10, context_chars: 360_000, temperature: None, home: home.to_path_buf(),
-            desktop: false, vision: true, host_pid: 0,
+            desktop: false, vision: true, ask_mode: true, host_pid: 0,
         };
         (Arc::new(Shared::new(cfg, out)), rx)
     }
@@ -1663,6 +1790,21 @@ mod tests {
 
     fn resp_of(id: u64) -> impl Fn(&Value) -> bool {
         move |v: &Value| v.get("method").is_none() && v["id"] == json!(id)
+    }
+
+    #[test]
+    fn default_mode_respects_ask_mode_flag() {
+        let dir = test_dir();
+        let cfg_auto = Config {
+            base_url: "http://127.0.0.1:1/v1".into(), api_key: "k".into(), model: "m1".into(), models: vec![],
+            max_steps: 5, context_chars: 360_000, temperature: None, home: dir.join("h1"),
+            desktop: false, vision: true, ask_mode: false, host_pid: 0,
+        };
+        assert_eq!(cfg_auto.default_mode(), "auto");
+        let mut cfg_ask = cfg_auto.clone();
+        cfg_ask.ask_mode = true;
+        assert_eq!(cfg_ask.default_mode(), "ask");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1746,6 +1888,52 @@ mod tests {
         req(&sh2, 8, "session/bogus", json!({}));
         let r = wait(&rx2, &mut seen2, resp_of(8));
         assert_eq!(r["error"]["code"], -32601);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_options_support_mode_and_reasoning_effort() {
+        NO_REASONING_EFFORT.store(false, Ordering::SeqCst);
+        let dir = test_dir();
+        let home = dir.join("home");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let reply = sse(&[json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]})]);
+        let (base, bodies) = fake_server(vec![reply]);
+        let (sh, rx) = harness(&home, &base);
+        let mut seen = Vec::new();
+
+        req(&sh, 1, "session/new", json!({ "cwd": work.to_string_lossy(), "mcpServers": [] }));
+        let r = wait(&rx, &mut seen, resp_of(1));
+        check::<protocol::NewSessionResponse>(&r["result"]);
+        let sid = r["result"]["sessionId"].as_str().unwrap().to_string();
+        let opts = r["result"]["configOptions"].as_array().unwrap();
+        let ids: Vec<&str> = opts.iter().filter_map(|o| o["id"].as_str()).collect();
+        assert_eq!(ids, vec!["model", "mode", "reasoning_effort"]);
+
+        // 切换模式与思考等级，并校验持久化
+        req(&sh, 2, "session/set_config_option", json!({ "sessionId": sid, "configId": "mode", "value": "auto" }));
+        let r = wait(&rx, &mut seen, resp_of(2));
+        check::<protocol::SetSessionConfigOptionResponse>(&r["result"]);
+        assert_eq!(r["result"]["configOptions"][1]["currentValue"], "auto");
+
+        req(&sh, 3, "session/set_config_option", json!({ "sessionId": sid, "configId": "reasoning_effort", "value": "high" }));
+        let r = wait(&rx, &mut seen, resp_of(3));
+        check::<protocol::SetSessionConfigOptionResponse>(&r["result"]);
+        assert_eq!(r["result"]["configOptions"][2]["currentValue"], "high");
+
+        req(&sh, 4, "session/prompt", json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": "hello" }] }));
+        let r = wait(&rx, &mut seen, resp_of(4));
+        assert_eq!(r["result"]["stopReason"], "end_turn");
+        let sent: Value = serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
+        assert_eq!(sent["reasoning_effort"], "high");
+
+        let (sh2, rx2) = harness(&home, &base);
+        let mut seen2 = Vec::new();
+        req(&sh2, 5, "session/load", json!({ "sessionId": sid, "cwd": work.to_string_lossy(), "mcpServers": [] }));
+        let r = wait(&rx2, &mut seen2, resp_of(5));
+        assert_eq!(r["result"]["configOptions"][1]["currentValue"], "auto");
+        assert_eq!(r["result"]["configOptions"][2]["currentValue"], "high");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -75,6 +75,8 @@ pub struct BindingInfo {
 pub struct ReplayRow {
     pub role: String,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 /// A session advertised by the adapter via session/list.
@@ -381,6 +383,9 @@ pub struct Workflow {
     /// connection graph; empty => sequential chain
     #[serde(default)]
     pub edges: Vec<Edge>,
+    /// Agent/user-authored custom interactive UI (HTML/CSS/JS) rendered in sandboxed iframe on Workflows page
+    #[serde(default)]
+    pub ui_html: String,
     pub last_run_at: Option<String>,
     pub next_run_at: Option<String>,
     pub created_at: String,
@@ -408,6 +413,10 @@ pub struct AgentLaunch {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
+    /// Per-agent HTTP/SOCKS proxy override: "" = follow global ACP proxy setting,
+    /// "direct" = force no proxy, or explicit URL like "http://127.0.0.1:7890".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy: String,
 }
 
 /// One image attachment on a chat prompt (base64 payload, no data: prefix).

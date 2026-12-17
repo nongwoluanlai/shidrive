@@ -46,7 +46,7 @@ function canonicalSchedule(s: ScheduleConfig | null): ScheduleConfig | null {
 /** Content-only fingerprint of the editable fields (runtime fields are deliberately excluded). */
 export function snapOf(w: Workflow | null): string {
   if (!w) return "";
-  return JSON.stringify({ n: w.name, d: w.description, en: w.enabled, t: w.trigger_type, s: canonicalSchedule(w.schedule), st: w.steps, ed: w.edges, env: w.env });
+  return JSON.stringify({ n: w.name, d: w.description, en: w.enabled, t: w.trigger_type, s: canonicalSchedule(w.schedule), st: w.steps, ed: w.edges, env: w.env, ui: w.ui_html ?? "" });
 }
 
 /** True while `id` has edits that are not yet confirmed by the backend (reactive). */

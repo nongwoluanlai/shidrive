@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { t } from "../i18n";
   // 常用提示词: CRUD + insert into chat composer.
   import { app, toast, savePrompts, nextId } from "../state.svelte";
@@ -7,11 +8,13 @@
   let editingId = $state<string | null>(null);
   let editTitle = $state("");
   let editContent = $state("");
+  let editEl = $state<HTMLDivElement | null>(null);
 
   function add() {
     editingId = "new";
     editTitle = "";
     editContent = "";
+    void tick().then(() => editEl?.scrollIntoView({ block: "nearest" }));
   }
 
   function startEdit(id: string) {
@@ -20,6 +23,7 @@
     editingId = id;
     editTitle = p.title;
     editContent = p.content;
+    void tick().then(() => editEl?.scrollIntoView({ block: "nearest" }));
   }
 
   async function save() {
@@ -62,16 +66,19 @@
       <button class="btn sm" onclick={add}><Icon name="plus" size={12} /> {t("新增")}</button>
       <button class="btn ghost sm" onclick={() => (app.overlay = null)}>✕</button>
     </div>
-    <div class="list">
-      {#if editingId}
-        <div class="edit">
-          <input placeholder={t("标题")} bind:value={editTitle} />
-          <textarea rows="4" placeholder={t("提示词内容")} bind:value={editContent}></textarea>
-          <div class="rowbtns">
-            <button class="btn sm primary" onclick={save}>{t("保存")}</button>
-            <button class="btn sm" onclick={() => (editingId = null)}>{t("取消")}</button>
-          </div>
+    {#snippet editBox()}
+      <div class="edit" bind:this={editEl}>
+        <input placeholder={t("标题")} bind:value={editTitle} />
+        <textarea rows="4" placeholder={t("提示词内容")} bind:value={editContent}></textarea>
+        <div class="rowbtns">
+          <button class="btn sm primary" onclick={save}>{t("保存")}</button>
+          <button class="btn sm" onclick={() => (editingId = null)}>{t("取消")}</button>
         </div>
+      </div>
+    {/snippet}
+    <div class="list">
+      {#if editingId === "new"}
+        {@render editBox()}
       {/if}
       {#each app.prompts as p (p.id)}
         <div class="row">
@@ -86,6 +93,9 @@
             <button class="btn ghost sm danger" onclick={() => del(p.id)}>✕</button>
           </div>
         </div>
+        {#if editingId === p.id}
+          {@render editBox()}
+        {/if}
       {:else}
         {#if !editingId}
           <p class="none">{t("还没有常用提示词，点「新增」创建")}</p>

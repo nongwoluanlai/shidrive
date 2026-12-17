@@ -202,6 +202,19 @@ impl Tools {
         which("codex.exe")
     }
 
+    /// Antigravity CLI (`agy.exe` / `agy`): PATH → %LOCALAPPDATA%\agy\bin\agy.exe → %USERPROFILE%\.local\bin\agy(.exe)
+    pub fn antigravity_exe(&self) -> Option<PathBuf> {
+        let local = std::env::var("LOCALAPPDATA").ok().map(PathBuf::from);
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok()
+            .map(PathBuf::from);
+        let from_path = which("agy.exe")
+            .or_else(|| which("agy.cmd"))
+            .or_else(|| which("agy"));
+        find_antigravity_in(local.as_deref(), home.as_deref(), from_path)
+    }
+
     /// zcode.cjs shipped inside the ZCode desktop app. Discovery: settings
     /// override → standard locations → a bounded walk over Programs dirs
     /// (install folder names and layouts vary across versions).
@@ -217,9 +230,13 @@ impl Tools {
         if let Some(pf) = std::env::var("ProgramFiles").ok() {
             candidates.push(PathBuf::from(pf).join("ZCode").join("resources").join("glm").join("zcode.cjs"));
         }
-        candidates.extend(self.walk_for_zcode_cli_all());
-        candidates.extend(self.zcode_via_start_menu_all());
         candidates.retain(|p| p.is_file());
+        // 标准安装目录已找到完整版 ZCode（含 @zcode 运行时包）时，跳过昂贵的目录遍历与 PowerShell 快捷方式扫描
+        if !candidates.iter().any(|p| self.zcode_completeness(p) >= 2) {
+            candidates.extend(self.walk_for_zcode_cli_all());
+            candidates.extend(self.zcode_via_start_menu_all());
+            candidates.retain(|p| p.is_file());
+        }
         candidates.sort_by_key(|p| std::cmp::Reverse(self.zcode_completeness(p)));
         candidates.into_iter().next()
     }
@@ -273,7 +290,7 @@ impl Tools {
     fn zcode_start_menu_lnks(&self) -> Vec<PathBuf> {
         let mut menus: Vec<PathBuf> = vec![];
         if let Ok(appdata) = std::env::var("APPDATA") {
-            menus.push(PathBuf::from(appdata).join("Microsoft").join("Start Menu").join("Programs"));
+            menus.push(PathBuf::from(appdata).join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
         }
         if let Ok(pd) = std::env::var("ProgramData") {
             menus.push(PathBuf::from(pd).join("Microsoft").join("Windows").join("Start Menu").join("Programs"));
@@ -421,9 +438,53 @@ pub fn which(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&path).map(|dir| dir.join(name)).find(|p| p.is_file())
 }
 
+pub(crate) fn find_antigravity_in(
+    local_appdata: Option<&Path>,
+    user_home: Option<&Path>,
+    from_path: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = from_path.filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    let mut candidates = Vec::new();
+    if let Some(local) = local_appdata {
+        candidates.push(local.join("agy").join("bin").join("agy.exe"));
+        candidates.push(local.join("agy").join("bin").join("agy.cmd"));
+        candidates.push(local.join("Programs").join("agy").join("agy.exe"));
+    }
+    if let Some(home) = user_home {
+        candidates.push(home.join(".local").join("bin").join("agy.exe"));
+        candidates.push(home.join(".local").join("bin").join("agy"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 #[cfg(test)]
 mod audit_tests {
     use super::*;
+
+    #[test]
+    fn antigravity_discovery_checks_local_appdata_and_path() {
+        let root = std::env::temp_dir().join(format!("agy-detect-{}", uuid::Uuid::new_v4()));
+        let local = root.join("local");
+        let home = root.join("home");
+        assert_eq!(find_antigravity_in(Some(&local), Some(&home), None), None);
+        let home_bin = home.join(".local").join("bin").join("agy");
+        std::fs::create_dir_all(home_bin.parent().unwrap()).unwrap();
+        std::fs::write(&home_bin, "").unwrap();
+        assert_eq!(find_antigravity_in(Some(&local), Some(&home), None), Some(home_bin.clone()));
+        let win_bin = local.join("agy").join("bin").join("agy.exe");
+        std::fs::create_dir_all(win_bin.parent().unwrap()).unwrap();
+        std::fs::write(&win_bin, "").unwrap();
+        // %LOCALAPPDATA%\agy\bin\agy.exe takes precedence over ~/.local/bin/agy
+        assert_eq!(find_antigravity_in(Some(&local), Some(&home), None), Some(win_bin.clone()));
+        // Explicit PATH hit wins over default locations
+        let path_bin = root.join("custom").join("agy.exe");
+        std::fs::create_dir_all(path_bin.parent().unwrap()).unwrap();
+        std::fs::write(&path_bin, "").unwrap();
+        assert_eq!(find_antigravity_in(Some(&local), Some(&home), Some(path_bin.clone())), Some(path_bin));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn provider_resolution_supports_desktop_and_adjacent_layouts_without_copying() {

@@ -37,7 +37,7 @@ export const ACCENTS = [
 const SHARED_VARS = [
   "--bg", "--bg-panel", "--bg-elev", "--bg-elev2", "--border", "--border-soft",
   "--text", "--text-dim", "--text-faint", "--accent", "--accent-contrast", "--accent-soft",
-  "--ok", "--warn", "--danger", "--code-bg", "--scroll", "--radius",
+  "--ok", "--warn", "--danger", "--code-bg", "--scroll", "--radius", "--font-size", "--font", "--mono",
 ];
 
 /** 最近一次在界面上探测到的用户气泡样式（没有打开对话时沿用，避免快照来回跳变）。 */
@@ -67,7 +67,14 @@ function userBubbleVars(cs: CSSStyleDeclaration): Record<string, string> {
 
 export function exportThemeVars(): Record<string, string> {
   const cs = getComputedStyle(document.body);
-  const out: Record<string, string> = { preset: document.documentElement.dataset.theme === "light" ? "light" : "dark" };
+  const bg = cs.getPropertyValue("--bg").trim();
+  // 实际明暗以生效后的 --bg 亮度为准（避免浅色基础主题 + 深色皮肤时仍报 light，导致 iframe/弹窗原生控件发白）
+  const preset = /^#[\da-f]{3}([\da-f]{3})?$/i.test(bg)
+    ? accentContrast(bg) === "#ffffff" ? "dark" : "light"
+    : cs.colorScheme === "dark" || document.documentElement.dataset.theme !== "light"
+      ? "dark"
+      : "light";
+  const out: Record<string, string> = { preset };
   for (const k of SHARED_VARS) {
     const v = cs.getPropertyValue(k).trim();
     if (v && v.length < 120 && !/url\(|expression|[;{}<>]/i.test(v)) out[k] = v;

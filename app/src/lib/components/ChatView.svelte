@@ -2,18 +2,46 @@
   import Icon from "./Icon.svelte";
   import { tick, untrack } from "svelte";
   import { prepareImage, MAX_IMAGES } from "../images";
-  import { app, chatKey, currentContext, finishTurn, setChatRows, pushLocal, toast, clearChat, sharedContextPrompt, switchAgent, loadChatLocal, saveCfgPref, clearCfgPref, fullAccessDefault, touchChat, nextId, adoptBinding, invalidateBindingRead, addDraftImage, clearDraftImages } from "../state.svelte";
+  import { app, chatKey, currentContext, finishTurn, setChatRows, pushLocal, toast, clearChat, sharedContextPrompt, switchAgent, loadChatLocal, saveCfgPref, clearCfgPref, fullAccessDefault, touchChat, nextId, adoptBinding, invalidateBindingRead, addDraftImage, clearDraftImages, formatNowTimestamp } from "../state.svelte";
 import { confirmDialog, promptDialog } from "../dialog.svelte";
   import { api } from "../ipc";
   import { emitSkinEvent } from "../skin-fx/bus";
   import MessageItem from "./MessageItem.svelte";
+  import AssistantTurn from "./AssistantTurn.svelte";
   import { t } from "../i18n";
   import ContextMenu from "./ContextMenu.svelte";
   import ChatTimeline from "./ChatTimeline.svelte";
   import { addScheduledSend, cancelScheduledSend, fmtAt, scheduledFor, sendScheduledNow } from "../scheduled-send.svelte";
   import { loadAfterAction, saveAfterAction as persistAfterAction, DEFAULT_POPUP_MSG, type AfterActionCfg, type AfterActionKind } from "../events";
-  import type { AgentType, Context, SessionReadyInfo } from "../types";
+  import AgyUsageView from "./AgyUsageView.svelte";
+  import type { AgentType, AntigravityUsageResult, Context, SessionReadyInfo } from "../types";
 import type { DisplayItem } from "../state.svelte";
+
+  let agyQuotaOpen = $state(false);
+  let agyQuotaBusy = $state(false);
+  let agyQuotaData = $state<AntigravityUsageResult | null>(null);
+
+  async function refreshAgyQuota() {
+    agyQuotaBusy = true;
+    try {
+      agyQuotaData = await api.acpAntigravityUsage();
+    } catch (e) {
+      toast("error", String(e));
+    } finally {
+      agyQuotaBusy = false;
+    }
+  }
+
+  function toggleAgyQuota() {
+    agyQuotaOpen = !agyQuotaOpen;
+    if (agyQuotaOpen && !agyQuotaData && !agyQuotaBusy) {
+      void refreshAgyQuota();
+    }
+  }
+
+  $effect(() => {
+    if (app.agent !== "antigravity") agyQuotaOpen = false;
+  });
 
   let input = $state("");
   let listEl: HTMLDivElement | undefined = $state();
@@ -30,103 +58,111 @@ import type { DisplayItem } from "../state.svelte";
   // 按会话记录“正在发送”，而不是整个组件一个开关：某个会话的回合进行中不应锁住其他会话。
   const sending = $derived(app.streaming[key] ?? false);
   const items = $derived(app.chat[key] ?? []);
+  // 将连续的非 user 条目按回合聚合成单个助手回复块（思考 + 工具调用折叠在过程条内，正文在下方），
+  // 避免流式期间“来一段打一段、最后才合并”导致的冗长排版。
+  type ChatBlock =
+    | { kind: "user"; id: string; item: DisplayItem }
+    | { kind: "turn"; id: string; items: DisplayItem[] };
+  const blocks = $derived.by<ChatBlock[]>(() => {
+    const out: ChatBlock[] = [];
+    for (const it of items) {
+      if (it.kind === "user") {
+        out.push({ kind: "user", id: it.id, item: it });
+      } else {
+        const last = out[out.length - 1];
+        if (last && last.kind === "turn") last.items.push(it);
+        else out.push({ kind: "turn", id: it.id, items: [it] });
+      }
+    }
+    return out;
+  });
+  // 搜索跳转命中过程内部条目时自动展开该回合的过程面板
+  let forceOpenTurns = $state<Record<string, boolean>>({});
   // ============ 有界滑窗渲染：内存/卡顿与定位能力兼得 ============
   // 设计：消息数据全量在内存（供搜索/时间轴索引），DOM 只渲染 [startIdx, endIdx)
   // 窗口（最多 MAX_RENDER 条）。窗口外的消息用「高度缓存 + 估算」占位，保持滚动条
   // 比例；所有定位（搜索跳转/时间轴/↑键）都通过 scrollToItem 原语：先把目标纳入
   // 窗口，再精准滚动。DOM 有界 → 长会话不再卡顿；索引全量 → 定位不丢。
   const CHUNK = 30;
-  const MAX_RENDER = 240;
+  const MAX_RENDER = 180;
   let startIdx = $state(0);
   let endIdx = $state(0);
-  // 会话切换时在渲染「之前」同步复位滑窗：旧会话的 startIdx/endIdx 不能带到新 items 上
-  // （长会话 startIdx 可达数千，新会话可能为空 → 占位计算越界抛错、整轮渲染中断）。
-  // 加载 effect 属于普通 $effect，晚于模板更新执行，来不及。
+  // 会话切换时在渲染「之前」同步复位滑窗：旧会话的 startIdx/endIdx 不能带到新 blocks 上
   let windowKey = "";
   $effect.pre(() => {
     const k = key;
     if (k === windowKey) return;
     windowKey = k;
     untrack(() => {
-      const n = app.chat[k]?.length ?? 0;
+      const n = blocks.length;
       endIdx = Math.min(n, CHUNK);
       startIdx = 0;
       if (n > CHUNK) { endIdx = n; startIdx = Math.max(0, n - CHUNK); }
+      forceOpenTurns = {};
     });
   });
-  const shownItems = $derived(items.slice(startIdx, endIdx));
+  const shownBlocks = $derived(blocks.slice(startIdx, endIdx));
   const olderCount = $derived(startIdx);
-  const newerHidden = $derived(Math.max(0, items.length - endIdx));
+  const newerHidden = $derived(Math.max(0, blocks.length - endIdx));
 
-  // 高度缓存：渲染过的消息记实测高度，未渲染的按类型/长度估算
+  // 高度缓存：渲染过的回合块记实测高度，未渲染的按类型/长度估算
   const hMap = new Map<string, number>();
   let hVersion = $state(0);
-  function estHeight(it: DisplayItem): number {
-    // tools/thought 默认折叠为一行摘要：按折叠高度估算（此前按全文长度估，
-    // 一个 115 次调用的工具块会被估到 4000px 上限，而实际只有 ~60px，
-    // 折叠块一多，顶部占位出现数千像素空白——滚动上翻大片空白的根因）。
-    if (it.kind === "tools") return 88;
-    if (it.kind === "thought") return 64;
-    const base = it.kind === "user" ? 84 : it.kind === "error" ? 76 : 72;
-    return Math.min(base + Math.round((it.text?.length ?? 0) * 0.28), 2600);
+  function estHeight(b: ChatBlock): number {
+    if (b.kind === "user") return Math.min(84 + Math.round((b.item.text?.length ?? 0) * 0.28), 2600);
+    let h = 76;
+    let hasProc = false;
+    let ansChars = 0;
+    for (const it of b.items) {
+      if (it.kind === "tools" || it.kind === "thought") hasProc = true;
+      else if (it.kind === "assistant") ansChars += it.text?.length ?? 0;
+      else if (it.kind === "error") h += 64;
+    }
+    if (hasProc) h += 44;
+    return Math.min(h + Math.round(ansChars * 0.28), 2600);
   }
-  function hOf(it: DisplayItem | undefined): number {
+  function hOf(b: ChatBlock | undefined): number {
     void hVersion;
-    if (!it) return 0; // 防御：索引越界不应中断渲染
-    return hMap.get(it.id) ?? estHeight(it);
+    if (!b) return 0; // 防御：索引越界不应中断渲染
+    return hMap.get(b.id) ?? estHeight(b);
   }
-  // 窗口外占位高度（保持滚动条长度与位置大致成比例）
-  // 占位高度增量缓存：会话回放/流式期间 items 每条追加都会让 $derived 失效，
-  // 全量 reduce 会造成 O(n²)（数千条的长会话回放直接把主线程打满——页面表现为
-  // 「服务繁忙」：下拉打不开、历史迟迟不出）。策略：
-  // - 顶部前缀 [0..startIdx) 只在 整表替换(chatRev)/窗口移动/测量版本 变化时重算，
-  //   尾部追加不触碰前缀 → 回放期间 O(1)；
-  // - 底部后缀按追加增量累加（每条只消费一次）→ 摊还 O(1)。
   const chatRevNum = () => app.chatRev[key] ?? 0;
-  const padCache = { rev: -1, start: -1, end: -1, hV: -1, len: -1, top: 0, bot: 0 };
+  const padCache = { key: "", rev: -1, start: -1, end: -1, hV: -1, len: -1, top: 0, bot: 0 };
   const topPad = $derived.by(() => {
     const rev = chatRevNum();
-    if (padCache.rev !== rev) {
-      // 整表替换（重绑/重放）：顺带清理 hMap 中已死条目的 id —— 每次重绑产生全新
-      // id 序列，不清会随重绑次数线性累积（内存持续上涨的来源之一）
+    if (padCache.key !== key || padCache.rev !== rev) {
       hMap.clear();
-      padCache.rev = rev; padCache.start = -1; padCache.end = -1; padCache.len = -1;
+      padCache.key = key; padCache.rev = rev; padCache.start = -1; padCache.end = -1; padCache.len = -1;
     }
     if (padCache.hV !== hVersion) {
       padCache.hV = hVersion; padCache.start = -1; padCache.end = -1;
     }
     if (padCache.start < 0 || padCache.start > startIdx) {
       let sum = 0;
-      const lim = Math.min(startIdx, items.length);
-      for (let i = 0; i < lim; i++) sum += hOf(items[i]);
+      const lim = Math.min(startIdx, blocks.length);
+      for (let i = 0; i < lim; i++) sum += hOf(blocks[i]);
       padCache.top = sum; padCache.start = startIdx;
     } else if (padCache.start < startIdx) {
-      // 窗口下滑（贴底流式回收顶部 / 向下跳转 / 下探扩窗）：从窗口顶端离场的条目
-      // 并入顶部占位，高度要「加」上去。v0.3.9 这里写成了减——长会话流式一段时间后
-      // 顶部占位被扣成负数、钳到 0：上方明明还有成百上千条，滚动条却显示已到顶，
-      // 上翻立刻撞到 scrollTop=0，搜索/时间轴按占位算出的落点也随之失真。
-      const lim = Math.min(startIdx, items.length);
-      for (let i = padCache.start; i < lim; i++) padCache.top += hOf(items[i]);
+      const lim = Math.min(startIdx, blocks.length);
+      for (let i = padCache.start; i < lim; i++) padCache.top += hOf(blocks[i]);
       padCache.start = startIdx;
     }
     return Math.max(0, padCache.top);
   });
   const botPad = $derived.by(() => {
-    topPad; // 顶部缓存先落地，保证 rev/hV 一致
-    if (padCache.end < 0 || padCache.end > endIdx || padCache.len > items.length) {
+    topPad;
+    if (padCache.end < 0 || padCache.end > endIdx || padCache.len > blocks.length) {
       let sum = 0;
-      for (let i = endIdx; i < items.length; i++) sum += hOf(items[i]);
-      padCache.bot = sum; padCache.end = endIdx; padCache.len = items.length;
+      for (let i = endIdx; i < blocks.length; i++) sum += hOf(blocks[i]);
+      padCache.bot = sum; padCache.end = endIdx; padCache.len = blocks.length;
     } else {
       if (padCache.end < endIdx) {
-        // 窗口下沿前移：进入窗口的项从底部占位扣除
-        for (let i = padCache.end; i < endIdx; i++) padCache.bot -= hOf(items[i]);
+        for (let i = padCache.end; i < endIdx; i++) padCache.bot -= hOf(blocks[i]);
         padCache.end = endIdx;
       }
-      if (padCache.len < items.length) {
-        // 尾部追加：增量累加（回放/流式每条只消费一次）
-        for (let i = padCache.len; i < items.length; i++) padCache.bot += hOf(items[i]);
-        padCache.len = items.length;
+      if (padCache.len < blocks.length) {
+        for (let i = padCache.len; i < blocks.length; i++) padCache.bot += hOf(blocks[i]);
+        padCache.len = blocks.length;
       }
     }
     return Math.max(0, padCache.bot);
@@ -175,13 +211,28 @@ import type { DisplayItem } from "../state.svelte";
 
   const idToIndex = $derived.by(() => {
     const m = new Map<string, number>();
-    items.forEach((it, i) => m.set(it.id, i));
+    blocks.forEach((b, i) => {
+      m.set(b.id, i);
+      if (b.kind === "turn") {
+        for (const it of b.items) m.set(it.id, i);
+      }
+    });
+    return m;
+  });
+  const idToBlockId = $derived.by(() => {
+    const m = new Map<string, string>();
+    for (const b of blocks) {
+      m.set(b.id, b.id);
+      if (b.kind === "turn") {
+        for (const it of b.items) m.set(it.id, b.id);
+      }
+    }
     return m;
   });
 
   // 把 index 纳入渲染窗口（以目标为中心开窗，双端不超 MAX_RENDER）
   function ensureRendered(index: number) {
-    const len = items.length;
+    const len = blocks.length;
     if (index >= startIdx && index < endIdx) return;
     let e = Math.min(len, index + Math.ceil(MAX_RENDER / 2));
     let s = Math.max(0, e - MAX_RENDER);
@@ -220,19 +271,28 @@ import type { DisplayItem } from "../state.svelte";
   let scrollingToItem = false;
   async function scrollToItem(id: string, align: "center" | "start" = "center"): Promise<boolean> {
     const idx = idToIndex.get(id);
+    const blockId = idToBlockId.get(id) ?? id;
     if (idx === undefined || !listEl) return false;
+    // 若搜索目标落在过程步骤内部，自动展开该回合的过程面板
+    const blk = blocks[idx];
+    if (blk?.kind === "turn") {
+      const inner = blk.items.find((x) => x.id === id);
+      if (inner && (inner.kind === "thought" || inner.kind === "tools")) {
+        forceOpenTurns[blk.id] = true;
+      }
+    }
     const seq = ++scrollToItemSeq;
     stickToBottom = false;
     pauseFollow(); // 跳转也算「用户在看历史」：3 秒后按距离决定是否恢复贴底
     ensureRendered(idx);
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     if (seq !== scrollToItemSeq) return false; // 已有更新的定位请求
-    const el = document.getElementById("msg-" + id) as HTMLElement | null;
+    const el = document.getElementById("msg-" + blockId) as HTMLElement | null;
     if (!el || !listEl) return false;
     scrollingToItem = true;
     const settled = settleAround(idx);
     try {
-      return await placeItem(seq, id, el, align);
+      return await placeItem(seq, blockId, el, align);
     } finally {
       for (const s of settled) s.classList.remove("cv-settle");
       if (seq === scrollToItemSeq) scrollingToItem = false;
@@ -291,14 +351,27 @@ import type { DisplayItem } from "../state.svelte";
     key;
     chatRev();
     untrack(() => {
-      endIdx = items.length;
+      endIdx = blocks.length;
       startIdx = Math.max(0, endIdx - CHUNK);
     });
   });
 
-  function loadOlder() {
+  async function loadOlder() {
+    if (!listEl || startIdx === 0) return;
+    const first = listEl.querySelector('.msgs-inner > div[id^="msg-"]') as HTMLElement | null;
+    const prevTop = first?.offsetTop ?? 0;
     startIdx = Math.max(0, startIdx - CHUNK);
     if (endIdx - startIdx > MAX_RENDER) endIdx = startIdx + MAX_RENDER;
+    await tick();
+    if (first && first.isConnected && listEl) {
+      const delta = first.offsetTop - prevTop;
+      if (delta !== 0) {
+        lastProgScrollAt = performance.now();
+        listEl.scrollTop += delta;
+        prevScrollTop = listEl.scrollTop;
+      }
+    }
+    measureRendered(true);
   }
 
   // 首条 / 末条已渲染消息相对视口顶部的位置（null = 没有渲染任何消息）
@@ -322,9 +395,8 @@ import type { DisplayItem } from "../state.svelte";
   // 距窗口边缘多近就顺序扩窗（像素）；再远就是「深入占位区」，按比例重开窗
   const EDGE_ZONE = 480;
 
-  // 上翻自动扩窗：视口接近已渲染窗口的顶边即触发，每轮以首条消息锚定视线，避免跳动。
-  // 判据是「距首条已渲染消息的距离」而不是 scrollTop 的绝对值：顶部占位随历史长度可达
-  // 几万像素，按 scrollTop<480 判断意味着要先滚过整段空白才会加载。
+  // 上翻自动扩窗：视口接近已渲染窗口的顶边即触发。
+  // 用 offsetTop（内容坐标系）+ await tick() 同帧补偿，不吞掉用户滚轮惯性、不会橡皮筋回弹。
   let loadingOlder = false;
   async function onListScrollTop() {
     if (loadingOlder || startIdx === 0 || !listEl) return;
@@ -335,22 +407,24 @@ import type { DisplayItem } from "../state.svelte";
     if (!near()) return;
     loadingOlder = true;
     try {
-      for (let round = 0; round < 5; round++) {
+      for (let round = 0; round < 4; round++) {
         const first = listEl.querySelector('.msgs-inner > div[id^="msg-"]') as HTMLElement | null;
-        const anchorTop = first?.getBoundingClientRect().top ?? 0;
+        const prevTop = first?.offsetTop ?? 0;
         const prevStart = startIdx;
         startIdx = Math.max(0, startIdx - CHUNK);
         if (endIdx - startIdx > MAX_RENDER) endIdx = startIdx + MAX_RENDER;
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await tick();
         if (!listEl) break;
-        if (first) {
-          lastProgScrollAt = performance.now();
-          listEl.scrollTop += first.getBoundingClientRect().top - anchorTop;
-          prevScrollTop = listEl.scrollTop;
+        if (first && first.isConnected) {
+          const delta = first.offsetTop - prevTop;
+          if (delta !== 0) {
+            lastProgScrollAt = performance.now();
+            listEl.scrollTop += delta;
+            prevScrollTop = listEl.scrollTop;
+          }
         }
         measureRendered(true);
         if (startIdx === 0 || startIdx === prevStart) break;
-        // 仍贴着窗口顶边才继续扩；已离开则停
         if (!near()) break;
       }
     } finally {
@@ -358,33 +432,31 @@ import type { DisplayItem } from "../state.svelte";
     }
   }
 
-  // 下探扩窗：跳转到中部历史后继续向下读，视口接近窗口底边时把窗口滑向下。
-  // 判据同样是「距末条已渲染消息的距离」：scrollHeight-scrollTop-clientHeight 把底部
-  // 占位也算进去了，只要窗口下面还有几百条未渲染，它就永远大于阈值，窗口永远不会下滑。
+  // 下探扩窗：同帧用 offsetTop 锚定，避免顶部回收时视线跳动或吞掉滚轮。
   let extendingBottom = false;
-  function extendBottomIfNeeded() {
+  async function extendBottomIfNeeded() {
     if (extendingBottom || newerHidden === 0 || !listEl) return;
     const bottom = lastRenderedBottom();
     if (bottom === null || bottom - listEl.clientHeight > EDGE_ZONE) return;
     const anchor = lastRenderedEl();
-    const anchorBottom = anchor?.getBoundingClientRect().bottom ?? 0;
+    const prevTop = anchor?.offsetTop ?? 0;
     extendingBottom = true;
-    endIdx = Math.min(items.length, endIdx + CHUNK);
-    if (endIdx - startIdx > MAX_RENDER) startIdx = endIdx - MAX_RENDER;
-    requestAnimationFrame(() => {
-      extendingBottom = false;
-      const a2 = lastRenderedEl();
-      if (anchor && a2 && listEl && anchor !== a2) {
-        // 顶部被回收时末条锚点会上移：把差值补回去，视线不动
-        const delta = anchor.isConnected ? anchor.getBoundingClientRect().bottom - anchorBottom : 0;
-        if (delta) {
+    try {
+      endIdx = Math.min(blocks.length, endIdx + CHUNK);
+      if (endIdx - startIdx > MAX_RENDER) startIdx = endIdx - MAX_RENDER;
+      await tick();
+      if (anchor && anchor.isConnected && listEl) {
+        const delta = anchor.offsetTop - prevTop;
+        if (delta !== 0) {
           lastProgScrollAt = performance.now();
           listEl.scrollTop += delta;
           prevScrollTop = listEl.scrollTop;
         }
       }
       measureRendered(true);
-    });
+    } finally {
+      extendingBottom = false;
+    }
   }
 
   // 定位上一条发出的消息气泡：按「会话历史顺序」逐条向上，而不是按视口位置。
@@ -405,7 +477,7 @@ import type { DisplayItem } from "../state.svelte";
     return cur;
   }
   async function jumpToPrevUserMessage() {
-    if (!items.length || !listEl) return;
+    if (!blocks.length || !listEl) return;
     let from: number;
     const lastIdx = prevJump ? idToIndex.get(prevJump.id) : undefined;
     if (prevJump && lastIdx !== undefined && (scrollingToItem || Math.abs(listEl.scrollTop - prevJump.top) < 8)) {
@@ -414,11 +486,11 @@ import type { DisplayItem } from "../state.svelte";
       from = viewportAnchorIndex();
     }
     let target = -1;
-    for (let i = Math.min(from, items.length - 1); i >= 0; i--) {
-      if (items[i].kind === "user") { target = i; break; }
+    for (let i = Math.min(from, blocks.length - 1); i >= 0; i--) {
+      if (blocks[i].kind === "user") { target = i; break; }
     }
     if (target < 0) { toast("info", t("没有更早的发出的消息")); return; }
-    const id = items[target].id;
+    const id = blocks[target].id;
     prevJump = { id, top: Number.NaN }; // 定位进行中：连点时按 id 继续向上
     const ok = await scrollToItem(id, "start");
     if (ok && listEl && prevJump?.id === id) prevJump = { id, top: listEl.scrollTop };
@@ -536,79 +608,39 @@ import type { DisplayItem } from "../state.svelte";
   let followSeenN = 0;
   let followSeenTail = 0;
 
-  // ============ 上翻缓冲：用户在看历史时不被实时输出拽回底部 ============
-  // 用户向上滚动即暂停贴底；停止滚动 RESUME_IDLE_MS 后：
-  //   - 离真实底部不超过一屏 → 恢复贴底（期间已有新内容则立即置底，否则等下一次内容更新）；
-  //   - 离得更远（在翻较早的历史）→ 保持不动，需要时点 ↓ 回到最新。
-  // 旧问题：流式输出时每个分片都会程序置底并刷新 lastProgScrollAt，而 onScroll 会把 300ms
-  // 内的滚动一律当作程序滚动的回声忽略——分片间隔 <300ms 时用户的上滚被全部吞掉，
-  // 根本脱离不了贴底。现在用真实输入事件（滚轮/触摸/拖滚动条）识别用户滚动。
-  const RESUME_IDLE_MS = 3000;
+  // ============ 贴底与手动滚动：用户上翻后绝不定时拽回底部 ============
+  // 仅在以下场景恢复贴底：用户手动滚回底部（dist < 40）、点击 ↓、发送新消息、切换会话。
   let lastUserScrollAt = 0;
   let draggingScrollbar = false;
-  let resumeTimer: ReturnType<typeof setTimeout> | null = null;
-  let resumeArmed = false; // 缓冲已过且离底部近：下一次内容更新即恢复贴底
-  // 用户最后一次滚动停下时离底部的距离：判断「是否在一屏之内」以它为准——
-  // 暂停期间流式输出不断追加，当前距离会越拉越大，不能算到用户头上
-  let userStopDist = 0;
-  let contentDirty = false; // 暂停期间来过新内容
   function resetFollowPause() {
-    if (resumeTimer) clearTimeout(resumeTimer);
-    resumeTimer = null;
-    resumeArmed = false;
-    contentDirty = false;
+    // 保留空壳函数以兼容既有调用点
   }
   function pauseFollow() {
-    if (stickToBottom) contentDirty = false; // 从贴底进入暂停：只统计此后的新内容
     stickToBottom = false;
-    resumeArmed = false;
-    if (listEl) userStopDist = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
-    scheduleResume();
-  }
-  function scheduleResume() {
-    if (resumeTimer) clearTimeout(resumeTimer);
-    resumeTimer = setTimeout(tryResumeFollow, RESUME_IDLE_MS);
-  }
-  function tryResumeFollow() {
-    resumeTimer = null;
-    if (stickToBottom || !listEl) return;
-    const idle = performance.now() - lastUserScrollAt;
-    if (draggingScrollbar || idle < RESUME_IDLE_MS - 20) {
-      // 期间仍有滚动：从最后一次滚动起重新计时
-      resumeTimer = setTimeout(tryResumeFollow, Math.max(200, RESUME_IDLE_MS - idle));
-      return;
-    }
-    if (searchOpen) return; // 正在用 Ctrl+F 搜索：不打扰
-    if (newerHidden > 0) return; // 窗口下面还有未渲染的新消息：说明停在中部历史
-    if (userStopDist > listEl.clientHeight) return; // 停下时离底部超过一屏：在看较早的历史，保持不动
-    if (contentDirty) {
-      contentDirty = false;
-      stickToBottom = true; // 贴底 effect 随即置底
-    } else {
-      resumeArmed = true;
-    }
   }
   function noteUserScroll() {
     lastUserScrollAt = performance.now();
-    if (!stickToBottom) scheduleResume();
   }
   function onMsgsWheel(e: WheelEvent) {
+    if (e.deltaY === 0) return;
+    lastUserScrollAt = performance.now();
     if (e.deltaY < 0 && listEl && listEl.scrollTop > 0) {
-      lastUserScrollAt = performance.now();
-      if (stickToBottom || resumeArmed) pauseFollow();
-      else scheduleResume();
-    } else if (e.deltaY !== 0) {
-      noteUserScroll();
+      stickToBottom = false;
     }
   }
   function onMsgsPointerDown(e: PointerEvent) {
     // 只认滚动条区域（点在 .msgs 自身、且位于内容宽度之外）
     if (!listEl || e.target !== listEl || e.offsetX < listEl.clientWidth) return;
     draggingScrollbar = true;
+    stickToBottom = false;
     lastUserScrollAt = performance.now();
     const up = () => {
       draggingScrollbar = false;
       noteUserScroll();
+      if (listEl && newerHidden === 0) {
+        const dist = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
+        if (dist < 40) stickToBottom = true;
+      }
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
     };
@@ -616,17 +648,19 @@ import type { DisplayItem } from "../state.svelte";
     window.addEventListener("pointercancel", up);
   }
   function onMsgsKeydown(e: KeyboardEvent) {
-    if (["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "].includes(e.key)) noteUserScroll();
+    if (["PageUp", "ArrowUp", "Home"].includes(e.key)) {
+      stickToBottom = false;
+      noteUserScroll();
+    } else if (["PageDown", "ArrowDown", "End", " "].includes(e.key)) {
+      noteUserScroll();
+    }
   }
   $effect(() => {
     const k = key;
-    const n = items.length;
-    const tailLen = items[n - 1]?.text.length ?? 0;
+    const n = blocks.length;
+    const itemN = items.length;
+    const tailLen = items[itemN - 1]?.text.length ?? 0;
     const rev = app.chatRev[k] ?? 0;
-    // 流式追加：贴底时窗口尾随到最新并回收顶部；阅读中途（未贴底）只在窗口未满时
-    // 顺延——此前无条件 endIdx = n，任何一次搜索/时间轴跳转之后整段尾巴（可达数千条）
-    // 都被塞进 DOM：ensureRendered 的有界窗口形同虚设，「加载更新的 N 条」按钮永远
-    // 不会出现，跳转后每一步都在成百上千个 content-visibility 占位上折腾。
     if (n > endIdx) {
       if (stickToBottom) {
         endIdx = n;
@@ -639,104 +673,71 @@ import type { DisplayItem } from "../state.svelte";
       lastKeyScrolled = k;
       lastRevSeen[k] = rev;
       stickToBottom = true;
-      untrack(() => resetFollowPause());
       prevJump = null;
     } else if (rev !== (lastRevSeen[k] ?? 0)) {
       // 历史加载完成（或清空重开）：无条件定位到底部
       lastRevSeen[k] = rev;
       stickToBottom = true;
-      untrack(() => resetFollowPause());
       prevJump = null;
     }
-    // 用户上翻暂停期间的内容更新：3 秒缓冲已过且离底部不远（resumeArmed）→ 恢复贴底；
-    // 否则只记下「有新内容」，等缓冲结束时再决定
-    const contentChanged = n !== followSeenN || tailLen !== followSeenTail;
-    followSeenN = n;
+    followSeenN = itemN;
     followSeenTail = tailLen;
-    if (!stickToBottom && contentChanged) {
-      if (resumeArmed) {
-        resumeArmed = false;
-        contentDirty = false;
-        stickToBottom = true;
-      } else {
-        contentDirty = true;
-      }
-    }
     if (!stickToBottom || !listEl) return;
     scrollToBottom();
-    // markdown/字体/图片异步撑高后再校准两次
-    requestAnimationFrame(() => {
-      if (stickToBottom && listEl) scrollToBottom();
-      requestAnimationFrame(() => {
-        if (stickToBottom && listEl) scrollToBottom();
-      });
-    });
   });
 
-  // 程序滚动时间戳：浏览器在内容撑高时会做「滚动锚定」调整并触发 scroll 事件，
-  // 该事件不是用户操作，不能据此取消贴底。
+  // 程序滚动时间戳：浏览器在内容撑高时触发的 scroll 事件不是用户操作，不能据此取消贴底。
   let lastProgScrollAt = 0;
   let prevScrollTop = 0;
   let scrollBottomScheduled = false;
   function scrollToBottom() {
-    if (!listEl) return;
+    if (!listEl || !stickToBottom) return;
     // rAF 合并：流式追加/缩放时 ResizeObserver 可能每帧多次触发
     if (scrollBottomScheduled) return;
     scrollBottomScheduled = true;
     requestAnimationFrame(() => {
       scrollBottomScheduled = false;
-      if (!listEl) return;
+      // 关键：若在排队期间用户向上滚轮/拖滚动条取消了 stickToBottom，绝不能再把用户拽回底部
+      if (!listEl || !stickToBottom) return;
       lastProgScrollAt = performance.now();
       listEl.scrollTop = listEl.scrollHeight;
-      prevScrollTop = listEl.scrollTop; // 程序置底后的基准（此前误写 scrollHeight，
-      // 导致贴底后首个滚动事件被误判为"用户上滚"而脱离贴底）
+      prevScrollTop = listEl.scrollTop;
     });
   }
   let prevClientH = 0;
   function onScroll() {
     if (!listEl) return;
     const now = performance.now();
-    // 视口尺寸变化（缩放/拖拽窗口边）引发的滚动事件：只更新基准，不做扩窗/导航——
-    // 否则「重排→滚动→重开窗→测量→占位高度变→再重排」的正反馈会在拖拽缩放时把主线程打满。
-    // 注意不能把 scrollHeight 变化也当作几何变化：content-visibility:auto 下每滚一段就有
-    // 条目被真正排版，长会话里几乎每个 scroll 事件 scrollHeight 都在变——v0.3.9 以此早退，
-    // 结果上翻进入占位区后再也不扩窗，视口停在大片空白里。
     const viewportChanged = listEl.clientHeight !== prevClientH;
     prevClientH = listEl.clientHeight;
-    // 1) 我们自己的程序滚动 echo（含 rAF 校准）忽略——但刚有真实滚动输入时不算回声：
-    //    流式输出期间程序置底极其频繁，旧逻辑会把用户的上滚也一并吞掉
     const userActive = draggingScrollbar || now - lastUserScrollAt < 400;
     if (draggingScrollbar) lastUserScrollAt = now;
-    if (!userActive && now - lastProgScrollAt < 300) return;
-    // 2) 内容撑高/锚定只会让 scrollTop 增大或不变；只有用户向上滚才会让 scrollTop 减小
+    if (!userActive && now - lastProgScrollAt < 200) {
+      prevScrollTop = listEl.scrollTop;
+      return;
+    }
     const scrolledUp = listEl.scrollTop < prevScrollTop - 2;
     prevScrollTop = listEl.scrollTop;
-    if (userActive || scrolledUp) userStopDist = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
     if (scrolledUp) {
-      if (stickToBottom || resumeArmed) pauseFollow();
-      else scheduleResume();
-    } else if (userActive && !stickToBottom) {
-      scheduleResume();
+      stickToBottom = false;
     }
     if (viewportChanged) return;
     if (scrolledUp) {
       if (startIdx > 0) {
         const t = firstRenderedTop();
-        if (t !== null && t > 240) void navigatePadIfNeeded(); // 已深入顶部占位区：按比例重开窗
-        else if (t !== null && t > -EDGE_ZONE) void onListScrollTop(); // 贴近窗口顶边：顺序扩窗
+        if (t !== null && t > 240) void navigatePadIfNeeded();
+        else if (t !== null && t > -EDGE_ZONE) void onListScrollTop();
       }
       return;
     }
     const dist = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight;
-    if (dist < 60 && newerHidden === 0) {
-      // 用户自己滚回了底部：立即恢复贴底（无需等缓冲）
+    if (dist < 40 && newerHidden === 0 && !draggingScrollbar) {
       stickToBottom = true;
-      resetFollowPause();
     }
     if (newerHidden > 0) {
       const b = lastRenderedBottom();
-      if (b !== null && b < listEl.clientHeight - 240) void navigateBottomPadIfNeeded(); // 已深入底部占位区
-      else extendBottomIfNeeded();
+      if (b !== null && b < listEl.clientHeight - 240) void navigateBottomPadIfNeeded();
+      else void extendBottomIfNeeded();
     }
   }
 
@@ -751,7 +752,7 @@ import type { DisplayItem } from "../state.svelte";
     if (firstTop === null || firstTop < 240) return; // 首条已接近视口顶部，走正常分块扩窗路径
     const frac = Math.min(0.999, Math.max(0, listEl.scrollTop / Math.max(1, topPad)));
     const target = Math.max(0, Math.min(startIdx - 1, Math.round(frac * startIdx)));
-    const targetId = items[target]?.id;
+    const targetId = blocks[target]?.id;
     if (!targetId) return;
     // 交给统一定位原语：开窗 + 逐帧收敛（占位条目补排版会移动目标）
     await scrollToItem(targetId, "start");
@@ -767,8 +768,8 @@ import type { DisplayItem } from "../state.svelte";
     // 视口顶部落在底部占位里的比例 → 换算成 [endIdx, items.length) 里的目标索引
     const padStart = listEl.scrollTop + bottom; // 占位区在滚动坐标系里的起点
     const frac = Math.min(0.999, Math.max(0, (listEl.scrollTop - padStart) / Math.max(1, botPad)));
-    const target = Math.min(items.length - 1, endIdx + Math.floor(frac * newerHidden));
-    const targetId = items[target]?.id;
+    const target = Math.min(blocks.length - 1, endIdx + Math.floor(frac * newerHidden));
+    const targetId = blocks[target]?.id;
     if (!targetId) return;
     await scrollToItem(targetId, "start");
   }
@@ -824,14 +825,20 @@ import type { DisplayItem } from "../state.svelte";
     clearDraftImages(turnKey);
     stickToBottom = true;
     app.promptRequests[turnKey] = requestId;
-    app.pendingMessage[turnKey] = pushLocal(turnKey, { kind: "user", text: text + (imgs.length ? `\n\n[图片 ×${imgs.length}]` : "") });
+    app.pendingMessage[turnKey] = pushLocal(turnKey, {
+      kind: "user",
+      text: text + (imgs.length ? `\n\n[图片 ×${imgs.length}]` : ""),
+      time: formatNowTimestamp(),
+    });
     app.streaming[turnKey] = true;
     emitSkinEvent("message.send");
+    let promptFailed = false;
     try {
       const res = await api.acpPrompt(turnCtx, turnAgent, text, imgs, requestId);
       const stop = res?.stopReason ?? "end_turn";
       if (stop !== "end_turn" && key === turnKey) toast("info", t("回合结束（{reason}）", { reason: String(stop) }));
     } catch (e) {
+      promptFailed = true;
       // A late error from an old request must not pollute a replacement session.
       if (app.promptRequests[turnKey] === requestId) {
         pushLocal(turnKey, { kind: "error", text: String(e) });
@@ -840,7 +847,8 @@ import type { DisplayItem } from "../state.svelte";
     } finally {
       // A started turn is completed by its matching status event; do not discard
       // queued final chunks just because the invoke promise resolved first.
-      if (app.activeTurn[turnKey]?.turnId !== requestId) finishTurn(turnAgent, turnCtx.id, requestId);
+      // However if the invoke rejected, always settle so the composer never stays stuck.
+      if (promptFailed || app.activeTurn[turnKey]?.turnId !== requestId) finishTurn(turnAgent, turnCtx.id, requestId);
     }
   }
 
@@ -944,6 +952,10 @@ import type { DisplayItem } from "../state.svelte";
     edit: "编辑",
     yolo: "自动执行",
     auto: "自动",
+    "accept-edits": "自动接受编辑",
+    "accept edits": "自动接受编辑",
+    accept_edits: "自动接受编辑",
+    bypasspermissions: "完全允许",
     // 思考等级（GLM low/high/max 等）
     off: "关闭",
     none: "无",
@@ -985,7 +997,9 @@ import type { DisplayItem } from "../state.svelte";
     code: "编码",
     architect: "架构",
     "accept-edits": "自动接受编辑",
-    bypasspermissions: "跳过确认",
+    acceptedits: "自动接受编辑",
+    accept_edits: "自动接受编辑",
+    bypasspermissions: "完全允许",
     default: "默认",
   };
   // codex 等适配器直接给英文模式名（无独立 id 时）按 name 匹配
@@ -995,6 +1009,7 @@ import type { DisplayItem } from "../state.svelte";
     "full access": "完全访问",
     "agent (full access)": "Agent 执行（完全访问）",
     "read only": "只读",
+    "accept edits": "自动接受编辑",
   };
   const zhMode = (name: string, id?: string) =>
     MODE_NAMES[(id ?? "").toLowerCase()] ?? MODE_NAMES[name.toLowerCase()] ?? MODE_NAME_TEXT[name.toLowerCase()] ?? name;
@@ -1063,7 +1078,30 @@ import type { DisplayItem } from "../state.svelte";
         placeholder: true,
       });
     }
-    return out;
+    // 固定从左到右排序（执行后动作固定最左）：模型 → 模式 → 思考等级 → 其他
+    const cfgRank = (id: string): number => {
+      const k = id.toLowerCase();
+      if (k === "model") return 0;
+      if (k === "mode") return 1;
+      if (
+        k === "thinking" ||
+        k === "thought" ||
+        k === "thought level" ||
+        k === "thought_level" ||
+        k === "reasoning" ||
+        k === "reasoning_effort" ||
+        k === "reasoning-effort" ||
+        k === "effort"
+      )
+        return 2;
+      if (k === "approval" || k === "approval_policy" || k === "sandbox" || k === "sandbox_mode" || k === "collaboration-mode" || k === "collaboration_mode")
+        return 3;
+      return 10;
+    };
+    return out
+      .map((item, idx) => ({ item, idx, rank: cfgRank(item.id) }))
+      .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+      .map((x) => x.item);
   });
 
   function setCfg(id: string, value: string) {
@@ -1305,10 +1343,39 @@ import type { DisplayItem } from "../state.svelte";
     pasteRange = { start: ta.selectionStart, end: ta.selectionEnd };
     pasteMenu = { x: e.clientX, y: e.clientY };
   }
+  function b64ToFile(mime: string, b64: string, name: string): File {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], name, { type: mime });
+  }
+
+  async function readClipboardImageFiles(): Promise<File[]> {
+    // 直接走后端读取系统剪贴板（有 Win32 格式快路径，文本剪贴板 0 子进程开销；
+    // 同时规避 WebView2 中 navigator.clipboard.read() 可能弹权限提示且不支持资源管理器图片文件的问题）
+    try {
+      const raw = await api.clipboardReadImages();
+      if (raw.length) {
+        return raw.map(([mime, b64], i) => {
+          const ext = mime.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+          return b64ToFile(mime, b64, `clipboard-${i + 1}.${ext}`);
+        });
+      }
+    } catch {
+      /* ignore and fall back to text */
+    }
+    return [];
+  }
+
   async function pasteIntoInput() {
     const pasteKey = key, range = { ...pasteRange };
     pasteMenu = null;
     try {
+      const imgs = await readClipboardImageFiles();
+      if (imgs.length) {
+        await attachImages(imgs, pasteKey);
+        return;
+      }
       const text = await api.clipboardReadText();
       if (!text) return;
       const draft = key === pasteKey ? input : (app.drafts[pasteKey] ?? "");
@@ -1390,10 +1457,10 @@ import type { DisplayItem } from "../state.svelte";
   // 走 base64 附件，两侧均支持，粘贴后随文本一起发送。
   // 多图：粘贴 / 「🖼」选择多张；统一预处理（格式、尺寸、体量），按选择顺序加入。
   // 不支持图片输入的适配器由后端改为落盘并在文本中给出路径。
-  async function attachImages(files: File[]) {
+  async function attachImages(files: File[], targetKey = key) {
     const imgs = files.filter((f) => f.type.startsWith("image/"));
     if (!imgs.length) return;
-    const attachmentKey = key;
+    const attachmentKey = targetKey;
     const attachmentRevision = app.draftImageRev[attachmentKey] ?? 0;
     const room = MAX_IMAGES - (app.draftImages[attachmentKey]?.length ?? 0);
     if (room <= 0) { toast("warn", t("每条消息最多附带 {n} 张图片", { n: MAX_IMAGES })); return; }
@@ -1405,7 +1472,13 @@ import type { DisplayItem } from "../state.svelte";
     }
   }
   function onPaste(e: ClipboardEvent) {
-    const files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/"));
+    let files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith("image/"));
+    if (!files.length && e.clipboardData?.items) {
+      files = Array.from(e.clipboardData.items)
+        .filter((it) => it.kind === "file" && it.type.startsWith("image/"))
+        .map((it) => it.getAsFile())
+        .filter((f): f is File => !!f);
+    }
     if (!files.length) return;
     e.preventDefault();
     void attachImages(files);
@@ -1477,6 +1550,30 @@ import type { DisplayItem } from "../state.svelte";
       {:else}
         <span class="badge">{t("未绑定会话")}</span>
       {/if}
+      {#if app.agent === "antigravity"}
+        <div class="agy-pop-wrap">
+          <button class="btn sm" onclick={toggleAgyQuota} title={t("查看 Antigravity 账号配额 / 余额")}>📊 {t("配额")}</button>
+          {#if agyQuotaOpen}
+            <div class="agy-pop">
+              <div class="agy-pop-head">
+                <strong>📊 {t("Antigravity 账号配额")}</strong>
+                <span class="spacer"></span>
+                <button class="btn ghost sm" disabled={agyQuotaBusy} onclick={refreshAgyQuota}>{agyQuotaBusy ? t("查询中…") : t("刷新")}</button>
+                <button class="btn ghost sm" onclick={() => (agyQuotaOpen = false)}>✕</button>
+              </div>
+              {#if agyQuotaBusy && !agyQuotaData}
+                <div class="agy-pop-dim">{t("查询中…")}</div>
+              {:else if agyQuotaData}
+                <AgyUsageView
+                  data={agyQuotaData}
+                  compact
+                  onLogin={() => void api.acpAntigravityLogin().catch((e) => toast("error", String(e)))}
+                />
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
       <button class="btn sm" disabled={streaming || loadingHere || sessionBusy} onclick={() => (app.historyBind = app.agent)} title={t("绑定 / 切换适配器中的历史会话")}>绑定</button>
       <button class="btn sm" disabled={streaming || loadingHere || sessionBusy} onclick={newSession} title={sessionId ? t("新建一个会话并绑定到当前上下文（原会话在 AI 端保留，可用「绑定」切回）") : t("创建新会话")}>
         {t("新会话")}
@@ -1525,13 +1622,21 @@ import type { DisplayItem } from "../state.svelte";
       {#if olderCount > 0}
         <button class="load-older" onclick={() => loadOlder()}>{t("加载更早的 {count} 条消息", { count: Math.min(CHUNK, olderCount) })}</button>
       {/if}
-      {#each shownItems as item (item.id)}
-        <div id={"msg-" + item.id}>
-          <MessageItem {item} />
+      {#each shownBlocks as block, bi (block.id)}
+        <div id={"msg-" + block.id}>
+          {#if block.kind === "user"}
+            <MessageItem item={block.item} />
+          {:else}
+            <AssistantTurn
+              items={block.items}
+              streaming={streaming && startIdx + bi === blocks.length - 1}
+              forceOpen={!!forceOpenTurns[block.id]}
+            />
+          {/if}
         </div>
       {/each}
       {#if newerHidden > 0}
-        <button class="load-older" onclick={() => { endIdx = Math.min(items.length, endIdx + CHUNK); if (endIdx - startIdx > MAX_RENDER) startIdx = endIdx - MAX_RENDER; }}>{t("加载更新的 {count} 条消息", { count: Math.min(CHUNK, newerHidden) })}</button>
+        <button class="load-older" onclick={() => { endIdx = Math.min(blocks.length, endIdx + CHUNK); if (endIdx - startIdx > MAX_RENDER) startIdx = endIdx - MAX_RENDER; }}>{t("加载更新的 {count} 条消息", { count: Math.min(CHUNK, newerHidden) })}</button>
       {/if}
       {#if botPad > 0}
         <div class="win-pad" style="height:{botPad}px"></div>
@@ -1543,7 +1648,8 @@ import type { DisplayItem } from "../state.svelte";
         <div class="session-occupied">⚠ {t("会话可能正被其他客户端使用，当前显示的是本地缓存。切换回来或稍后重试可获取最新内容。")}</div>
       {/if}
       {#if streaming}
-        <div class="thinking"><span class="dot accent pulse"></span> {t("{agent} 正在工作中…", { agent: agentLabel(app.agent) })}</div>
+        {@const bgCount = app.backgroundSubagents[key] ?? 0}
+        <div class="thinking"><span class="dot accent pulse"></span> {bgCount > 0 ? t("{agent} 后台子智能体运行中（{count}）…", { agent: agentLabel(app.agent), count: bgCount }) : t("{agent} 正在工作中…", { agent: agentLabel(app.agent) })}</div>
       {/if}
     {/if}
       </div>
@@ -1790,15 +1896,8 @@ import type { DisplayItem } from "../state.svelte";
     }
   }
   .win-pad { flex: none; }
-  /* 离屏消息跳过排版与绘制（contain-intrinsic-size 撑住滚动条），长会话不卡 */
-  .msgs-inner > div[id^="msg-"] {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 120px;
-  }
-  /* 定位期间目标附近的条目强制排版（见 settleAround），让 auto 记住真实高度 */
-  .msgs-inner > div[id^="msg-"]:global(.cv-settle) {
-    content-visibility: visible;
-  }
+  /* 已使用有界滑窗（MAX_RENDER）控制 DOM 数量；不再对窗口内消息套 content-visibility:auto，
+     避免与 overflow-anchor:none 叠加导致上翻滚过高度 >120px 的消息时视口剧烈漂移跳动 */
   .chat-search {
     display: flex;
     align-items: center;
@@ -2058,4 +2157,24 @@ import type { DisplayItem } from "../state.svelte";
     border-radius: 999px;
   }
   .load-older:hover { color: var(--accent); border-color: var(--accent); }
+  .agy-pop-wrap { position: relative; }
+  .agy-pop {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 80;
+    width: 316px;
+    max-width: min(316px, 86vw);
+    overflow: hidden;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .agy-pop-head { display: flex; align-items: center; gap: 6px; font-size: 0.84em; }
+  .agy-pop-dim { color: var(--text-faint); font-size: 0.8em; }
 </style>

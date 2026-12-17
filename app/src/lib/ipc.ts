@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AgentBinding,
   AgentEnvStatusItem,
+  AntigravityUsageResult,
   ShidriveAgentConfig,
   ShidriveAgentConfigView,
   AgentLaunch,
@@ -93,10 +94,15 @@ export const api = {
   deepseekResolveDsh: (path: string) => invoke<string>("deepseek_resolve_dsh", { path }),
   pickFolder: (title?: string, initial?: string) => invoke<string | null>("pick_folder", { title: title ?? null, initial: initial ?? null }),
   acpPiLogin: (cwd?: string) => invoke<void>("acp_pi_login", { cwd: cwd ?? null }),
+  acpAntigravityProxyInstall: () => invoke<string>("acp_antigravity_proxy_install"),
+  acpAntigravityLogin: () => invoke<void>("acp_antigravity_login"),
+  acpAntigravityUsage: () => invoke<AntigravityUsageResult>("acp_antigravity_usage"),
   acpDeepseekNew: (context: Context) => invoke<string>("acp_deepseek_new", { context }),
   acpPrompt: (context: Context, agent_type: string, text: string, images?: { data: string; mime: string }[], requestId?: string) =>
     invoke<{ stopReason?: string }>("acp_prompt", { context, agentType: agent_type, text, images: images ?? [], requestId }),
   acpCancel: (context_id: string, agent_type: string) => invoke<boolean>("acp_cancel", { contextId: context_id, agentType: agent_type }),
+  acpSteer: (context_id: string, agent_type: string, text: string) =>
+    invoke<boolean>("acp_steer", { contextId: context_id, agentType: agent_type, text }),
   acpSetMode: (context_id: string, agent_type: string, mode_id: string) =>
     invoke<void>("acp_set_mode", { contextId: context_id, agentType: agent_type, modeId: mode_id }),
   acpSetConfigOption: (context_id: string, agent_type: string, option_id: string, value: unknown, expectedSessionId?: string) =>
@@ -115,6 +121,7 @@ export const api = {
   // fs
   fsList: (path: string) => invoke<DirEntryInfo[]>("fs_list", { path }),
   fsRead: (path: string) => invoke<[string, boolean]>("fs_read", { path }),
+  fsReadImage: (path: string) => invoke<[string, string, number]>("fs_read_image", { path }),
   fsWrite: (path: string, content: string) => invoke<void>("fs_write", { path, content }),
   fsCreateFile: (path: string) => invoke<void>("fs_create_file", { path }),
   fsCreateDir: (path: string) => invoke<void>("fs_create_dir", { path }),
@@ -156,6 +163,7 @@ export const api = {
     steps: WorkflowStep[];
     env?: Record<string, string>;
     edges?: Edge[];
+    ui_html?: string;
   }) =>
     invoke<Workflow>("workflow_create", {
       projectId: w.project_id,
@@ -167,11 +175,13 @@ export const api = {
       steps: w.steps,
       env: w.env ?? {},
       edges: w.edges ?? [],
+      uiHtml: w.ui_html ?? "",
     }),
   /** Saves editable fields only; the returned row carries the server-owned last_run_at/next_run_at. */
   workflowUpdate: (workflow: Workflow) => invoke<Workflow>("workflow_update", { workflow }),
   workflowDelete: (id: string) => invoke<void>("workflow_delete", { id }),
-  workflowRun: (id: string) => invoke<void>("workflow_run", { id }),
+  workflowRun: (id: string, envOverrides?: Record<string, string>) =>
+    invoke<void>("workflow_run", envOverrides ? { id, envOverrides } : { id }),
   workflowStop: (run_id: string) => invoke<void>("workflow_stop", { runId: run_id }),
   runsList: (workflow_id: string, limit = RUN_HISTORY_LIMIT) => invoke<WorkflowRun[]>("runs_list", { workflowId: workflow_id, limit }),
 
@@ -223,6 +233,7 @@ export const api = {
   skinAssetData: (skinDir: string, file: string) => invoke<string>("skin_asset_data", { skinDir, file }),
   clipboardWriteText: (text: string) => invoke<void>("clipboard_write_text", { text }),
   clipboardReadText: () => invoke<string>("clipboard_read_text"),
+  clipboardReadImages: () => invoke<[string, string][]>("clipboard_read_images"),
   uiLog: (kind: string, text: string) => invoke<void>("ui_log", { kind, text }).catch(() => {}),
   nodeDownload: () => invoke<string>("node_download"),
   agentConfigGet: (agent_type: string) => invoke<AgentLaunch>("agent_config_get", { agentType: agent_type }),

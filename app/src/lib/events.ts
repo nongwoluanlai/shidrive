@@ -1,6 +1,6 @@
 // Wire backend events to global state. Called once from App.svelte on mount.
 import { listen } from "@tauri-apps/api/event";
-import { app, applySessionUpdate, applyBindingStatus, adoptBinding, capabilityLists, toast, chatKey, gotoSession, refreshWorkflows, pushLocal, finishTurn } from "./state.svelte";
+import { app, applySessionUpdate, applyBindingStatus, adoptBinding, capabilityLists, toast, chatKey, gotoSession, refreshWorkflows, pushLocal, finishTurn, formatNowTimestamp } from "./state.svelte";
 import type { AgentType, ElicitationRequest, GlobalLogEntry, PermissionRequest, SessionReadyInfo } from "./types";
 import { pushGlobalLog } from "./global-log.svelte";
 import { forgetWorkflow } from "./components/wf-autosave.svelte";
@@ -60,8 +60,17 @@ function fireAfterAction(contextId: string, agentType: string) {
   }
 }
 
+let wiredUnlistens: (() => void)[] = [];
+
 export async function wireEvents() {
-  await listen<{
+  for (const off of wiredUnlistens.splice(0)) {
+    try { off(); } catch { /* ignore */ }
+  }
+  const on = async <T,>(event: string, handler: (e: { payload: T }) => void) => {
+    const off = await listen<T>(event, handler);
+    wiredUnlistens.push(off);
+  };
+  await on<{
     agentType: AgentType;
     sessionId?: string;
     contextId?: string | null;
@@ -87,15 +96,15 @@ export async function wireEvents() {
   });
 
   // 网站接入：网页端发出的提问同步显示到桌面聊天（回合状态由 binding-status 事件驱动）
-  await listen<{ contextId: string; agentType: string; text: string; origin: string; time?: string }>("chat://prompt", (e) => {
+  await on<{ contextId: string; agentType: string; text: string; origin: string; time?: string }>("chat://prompt", (e) => {
     const p = e.payload;
     if (p?.origin !== "web" || !p.contextId) return;
     const key = chatKey(p.contextId, p.agentType);
     if (!app.chat[key] || !app.bindingSession[key]) return;
-    pushLocal(key, { kind: "user", text: p.text, time: p.time });
+    pushLocal(key, { kind: "user", text: p.text, time: p.time || formatNowTimestamp() });
   });
 
-  await listen<{ agentType: AgentType; state: string }>("acp://status", (e) => {
+  await on<{ agentType: AgentType; state: string }>("acp://status", (e) => {
     app.agentStatus[e.payload.agentType] = e.payload.state;
     // 适配器断开或重启：立即清理该 agent 残留的前端运行态，避免出现幽灵“运行中”
     if (e.payload.state === "disconnected") {
@@ -110,36 +119,45 @@ export async function wireEvents() {
     }
   });
 
-  await listen<PermissionRequest>("acp://permission", (e) => {
+  await on<PermissionRequest>("acp://permission", (e) => {
     app.permissions.push(e.payload);
   });
 
-  await listen<ElicitationRequest>("acp://elicitation", (e) => {
+  await on<ElicitationRequest>("acp://elicitation", (e) => {
     app.elicitations.push(e.payload);
   });
 
-  await listen<{ requestIds: string[] }>("acp://requests-cancelled", (e) => {
+  await on<{ requestIds: string[] }>("acp://requests-cancelled", (e) => {
     const ids = new Set(e.payload.requestIds);
     app.permissions = app.permissions.filter((r) => !ids.has(r.requestId));
     app.elicitations = app.elicitations.filter((r) => !ids.has(r.requestId));
   });
 
-  await listen<SessionReadyInfo>("acp://session-ready", (e) => {
+  await on<{ agentType: AgentType }>("acp://caps-invalidated", (e) => {
+    delete app.agentCaps[e.payload.agentType];
+  });
+
+  await on<SessionReadyInfo>("acp://session-ready", (e) => {
     const p = e.payload;
     const key = chatKey(p.contextId, p.agentType);
     const old = app.sessionInfo[key];
     const prev = old?.sessionId === p.sessionId && old.connectionId === p.connectionId ? old : undefined;
     adoptBinding(key, p.sessionId);
     const merged: SessionReadyInfo = { ...p, response: { ...prev?.response, ...p.response } };
-    const cached = capabilityLists(app.agentCaps[p.agentType] ?? {});
+    const storedCaps = app.agentCaps[p.agentType];
+    // 适配器版本升级后自动失效旧缓存，避免旧版模型/配置项引发 -32602
+    const versionMatches =
+      !p.adapterVersion || !storedCaps?._adapterVersion || storedCaps._adapterVersion === p.adapterVersion;
+    const cached = versionMatches ? capabilityLists(storedCaps ?? {}) : {};
     if (!merged.response.models && cached.models) merged.response.models = cached.models;
     if (!merged.response.configOptions?.length && cached.configOptions) merged.response.configOptions = cached.configOptions;
     app.sessionInfo[key] = merged;
     if (p.title != null) app.bindingTitleMap[key] = p.title;
     const caps = merged.response;
     if (caps.models || caps.configOptions) {
-      app.agentCaps[p.agentType] = capabilityLists(caps);
-      void api.settingsSet("caps." + p.agentType, JSON.stringify(app.agentCaps[p.agentType])).catch(() => {});
+      const nextCaps = { ...capabilityLists(caps), ...(p.adapterVersion ? { _adapterVersion: p.adapterVersion } : {}) };
+      app.agentCaps[p.agentType] = nextCaps;
+      void api.settingsSet("caps." + p.agentType, JSON.stringify(nextCaps)).catch(() => {});
     }
     // Pre-session choices belong to a context+agent, not to whichever session
     // happens to become ready first on this adapter.
@@ -152,9 +170,9 @@ export async function wireEvents() {
     }
   });
 
-  await listen<{
+  await on<{
     contextId: string; agentType: string; status: string; sessionId: string;
-    turnId: string; connectionId?: string; source?: string; reconciled?: boolean;
+    turnId: string; connectionId?: string; source?: string; reconciled?: boolean; backgroundSubagents?: number;
   }>("acp://binding-status", (e) => {
     if (applyBindingStatus(e.payload)) {
       app.treeRev++;
@@ -163,15 +181,16 @@ export async function wireEvents() {
   });
 
   // Workflow output is displayed in its run log; only refresh the file tree here.
-  await listen<{ status: string }>("acp://workflow-status", (e) => {
+  await on<{ status: string }>("acp://workflow-status", (e) => {
     if (e.payload.status === "completed" || e.payload.status === "interrupted") app.treeRev++;
   });
 
   // workflow run log/status: global so the 运行中 view keeps state across tab switches
-  await listen<{ runId: string; line: string }>("wf://log", (e) => {
+  await on<{ runId: string; line: string }>("wf://log", (e) => {
     const { runId, line } = e.payload;
     const logs = app.wfLiveLogs;
-    logs[runId] = (logs[runId] ?? "") + line + "\n";
+    const next = (logs[runId] ?? "") + line + "\n";
+    logs[runId] = next.length > 400_000 ? next.slice(next.length - 300_000) : next;
     // keep memory bounded: keep only the 20 most recent run logs
     const keys = Object.keys(logs);
     if (keys.length > 20) {
@@ -182,13 +201,13 @@ export async function wireEvents() {
   });
 
   // 弹窗提醒被点击：后端已唤出主窗口，这里切到对应项目 / 上下文 / Agent 会话
-  await listen<{ contextId: string; agentType: string; projectId?: string | null }>("notify://clicked", (e) => {
+  await on<{ contextId: string; agentType: string; projectId?: string | null }>("notify://clicked", (e) => {
     const p = e.payload;
     void gotoSession(p.projectId ?? null, p.contextId, p.agentType as AgentType);
   });
 
   // 单次定时工作流「执行后销毁」：引擎已删除，刷新列表并清掉选中/草稿
-  await listen<{ workflowId: string; projectId: string; name: string }>("wf://deleted", (e) => {
+  await on<{ workflowId: string; projectId: string; name: string }>("wf://deleted", (e) => {
     const { workflowId, projectId, name } = e.payload;
     delete app.wfRunning[workflowId];
     if (app.workflowSelected === workflowId) app.workflowSelected = null;
@@ -197,11 +216,22 @@ export async function wireEvents() {
     toast("info", `单次工作流「${name}」已执行完成并按设置自动删除`);
   });
 
-  await listen<GlobalLogEntry>("glog://entry", (e) => {
+  // MCP 创建/修改/删除工作流：实时同步侧边栏与工作流视图，无需手动切项目刷新
+  await on<{ projectId: string; workflowId: string; action: string }>("wf://changed", (e) => {
+    const { projectId, workflowId, action } = e.payload;
+    if (action === "deleted") {
+      delete app.wfRunning[workflowId];
+      if (app.workflowSelected === workflowId) app.workflowSelected = null;
+      forgetWorkflow(workflowId);
+    }
+    if (app.projectId === projectId) void refreshWorkflows();
+  });
+
+  await on<GlobalLogEntry>("glog://entry", (e) => {
     pushGlobalLog(e.payload);
   });
 
-  await listen<{ runId: string; workflowId: string; status: string }>("wf://status", (e) => {
+  await on<{ runId: string; workflowId: string; status: string }>("wf://status", (e) => {
     const { runId, workflowId, status } = e.payload;
     if (status === "running") {
       app.wfRunning[workflowId] = runId;

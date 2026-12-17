@@ -96,6 +96,51 @@ pub fn read_file(path: &str) -> Result<(String, bool), String> {
     Ok((String::from_utf8_lossy(&data).to_string(), false))
 }
 
+pub fn image_mime(path: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// 读取本地图片为 (mime, base64, size_bytes)，限制 20MB。
+pub fn read_image(path: &str) -> Result<(String, String, u64), String> {
+    let mime = image_mime(path).ok_or_else(|| "不支持的图片格式".to_string())?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("无法读取图片: {e}"))?;
+    if meta.len() > 20 * 1024 * 1024 {
+        return Err("图片超过 20MB，暂不支持预览".into());
+    }
+    let data = std::fs::read(path).map_err(|e| format!("无法读取图片: {e}"))?;
+    Ok((mime.to_string(), base64_encode(&data), data.len() as u64))
+}
+
 pub fn write_file(path: &str, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("写入失败: {e}"))
 }
@@ -313,6 +358,109 @@ pub fn read_text_from_clipboard() -> Result<String, String> {
     }
 }
 
+#[cfg(windows)]
+fn clipboard_may_have_image() -> bool {
+    const CF_BITMAP: u32 = 2;
+    const CF_DIB: u32 = 8;
+    const CF_HDROP: u32 = 15;
+    const CF_DIBV5: u32 = 17;
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    }
+    unsafe {
+        if IsClipboardFormatAvailable(CF_DIB) != 0
+            || IsClipboardFormatAvailable(CF_BITMAP) != 0
+            || IsClipboardFormatAvailable(CF_DIBV5) != 0
+            || IsClipboardFormatAvailable(CF_HDROP) != 0
+        {
+            return true;
+        }
+        let png: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+        let fmt = RegisterClipboardFormatW(png.as_ptr());
+        fmt != 0 && IsClipboardFormatAvailable(fmt) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn clipboard_may_have_image() -> bool {
+    false
+}
+
+/// 读系统剪贴板图片（截图/复制的图片，或资源管理器复制的图片文件），返回 Vec<(mime, base64)>。
+/// 剪贴板里没有图片时返回空数组，供前端回退到文本粘贴。
+pub fn read_images_from_clipboard() -> Result<Vec<(String, String)>, String> {
+    if !clipboard_may_have_image() {
+        return Ok(Vec::new());
+    }
+    let script = concat!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;",
+        "$done = $false;",
+        "if ([System.Windows.Forms.Clipboard]::ContainsData('PNG')) {",
+        "  $s = [System.Windows.Forms.Clipboard]::GetData('PNG');",
+        "  if ($s -is [System.IO.Stream]) {",
+        "    $ms = New-Object System.IO.MemoryStream;",
+        "    $s.CopyTo($ms);",
+        "    $s.Dispose();",
+        "    if ($ms.Length -gt 0) {",
+        "      Write-Output ('IMG:' + [Convert]::ToBase64String($ms.ToArray()));",
+        "      $done = $true;",
+        "    }",
+        "    $ms.Dispose();",
+        "  }",
+        "}",
+        "if (-not $done -and [System.Windows.Forms.Clipboard]::ContainsImage()) {",
+        "  $img = [System.Windows.Forms.Clipboard]::GetImage();",
+        "  if ($img) {",
+        "    $ms = New-Object System.IO.MemoryStream;",
+        "    $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png);",
+        "    $img.Dispose();",
+        "    Write-Output ('IMG:' + [Convert]::ToBase64String($ms.ToArray()));",
+        "    $ms.Dispose();",
+        "    $done = $true;",
+        "  }",
+        "}",
+        "if (-not $done -and [System.Windows.Forms.Clipboard]::ContainsFileDropList()) {",
+        "  foreach ($f in [System.Windows.Forms.Clipboard]::GetFileDropList()) {",
+        "    Write-Output ('FILE:' + $f);",
+        "  }",
+        "}"
+    );
+    let mut c = std::process::Command::new("powershell");
+    let out = hide_window(&mut c)
+        .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map_err(|e| format!("读取剪贴板图片失败: {e}"))?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut images = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if let Some(b64) = line.strip_prefix("IMG:") {
+            if !b64.is_empty() {
+                images.push(("image/png".to_string(), b64.to_string()));
+                break;
+            }
+        } else if let Some(path) = line.strip_prefix("FILE:") {
+            if images.len() >= 8 {
+                break;
+            }
+            if let Some(mime) = image_mime(path) {
+                if mime != "image/svg+xml" {
+                    if let Ok((m, b64, _)) = read_image(path) {
+                        images.push((m, b64));
+                    }
+                }
+            }
+        }
+    }
+    Ok(images)
+}
+
 /// Current user's Desktop folder path.
 pub fn desktop_dir() -> Result<String, String> {
     let mut c = std::process::Command::new("powershell");
@@ -334,6 +482,16 @@ mod tests {
 
     fn entry(name: &str, is_dir: bool) -> DirEntryInfo {
         DirEntryInfo { name: name.into(), path: name.into(), is_dir, size: 0, mtime: String::new() }
+    }
+
+    #[test]
+    fn image_mime_and_base64_work() {
+        assert_eq!(image_mime("a/b/pic.PNG"), Some("image/png"));
+        assert_eq!(image_mime("photo.jpeg"), Some("image/jpeg"));
+        assert_eq!(image_mime("logo.svg"), Some("image/svg+xml"));
+        assert_eq!(image_mime("notes.md"), None);
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
     }
 
     #[test]

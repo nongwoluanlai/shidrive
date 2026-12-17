@@ -1,6 +1,6 @@
 <script lang="ts">
   // 图形化工作流：SVG 节点画布（并行分支、自由连线）+ 触发按钮 + {t("运行历史")}右列。
-  import { onDestroy, onMount, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { app, currentProject, refreshWorkflows, toast } from "../state.svelte";
   import { api, RUN_HISTORY_LIMIT } from "../ipc";
   import type { Edge, ScheduleConfig, Workflow, WorkflowRun, WorkflowStep } from "../types";
@@ -9,6 +9,7 @@
   import { confirmDialog, promptDialog } from "../dialog.svelte";
   import { firstLineOf } from "./wf-firstline";
   import ContextMenu from "./ContextMenu.svelte";
+  import WorkflowUiHost from "./WorkflowUiHost.svelte";
   import { t } from "../i18n";
   import type { MenuItem } from "./menu-item";
 
@@ -17,6 +18,24 @@
   let contexts = $state<{ id: string; name: string }[]>([]);
   let runs = $state<WorkflowRun[]>([]);
   let openRun = $state<string | null>(null);
+  let rlogEl = $state<HTMLPreElement | null>(null);
+  let rlogPinned = $state(true);
+  let nodeMeasureRev = $state(0);
+
+  async function refreshRuns(wfId: string, preferredRunId?: string | null) {
+    try {
+      const list = await api.runsList(wfId);
+      if (runsFor === wfId || app.workflowSelected === wfId) {
+        runs = list;
+        if (preferredRunId) {
+          const r = list.find((x) => x.id === preferredRunId);
+          if (r && !app.wfLiveLogs[r.id] && r.log) app.wfLiveLogs[r.id] = r.log;
+        }
+      }
+    } catch {
+      // ignore transient refresh errors
+    }
+  }
   let selectedStep = $state<number | null>(null);
   let propsOpen = $state(false);
   let selectedEdge = $state<number | null>(null);
@@ -28,9 +47,11 @@
   const HINT_ENV = "{{env.X}}";
   const HINT_DATE = "{{date:yyyy-MM-dd}}";
   let nodeDlg = $state<number | null>(null);
+  let viewMode = $state<"ui" | "canvas" | "code">("canvas");
 
   const selected = $derived(app.workflows.find((w) => w.id === app.workflowSelected) ?? null);
   const running = $derived(app.workflowSelected ? !!app.wfRunning[app.workflowSelected] : false);
+  const hasCustomUi = $derived(!!(selected?.ui_html ?? "").trim());
 
   // 删除联动：侧栏或本页删除后 app.workflows 更新，这里自动清掉失效选中
   $effect(() => {
@@ -56,6 +77,8 @@
       return;
     }
     untrack(() => {
+      const w = app.workflows.find((x) => x.id === id);
+      viewMode = (w?.ui_html ?? "").trim() ? "ui" : "canvas";
       runsFor = id;
       void (async () => {
         try {
@@ -145,17 +168,142 @@
     }
   }
 
-  async function runNow() {
+  async function runNow(envOverrides?: Record<string, string>): Promise<boolean> {
+    if (!selected) return false;
+    const wfId = selected.id;
+    const ok = await runWorkflowInteractive(wfId, envOverrides ? { envOverrides } : {});
+    if (ok) {
+      const rid = app.wfRunning[wfId] ?? null;
+      if (rid) openRun = rid;
+      void refreshRuns(wfId, rid);
+    }
+    return ok;
+  }
+
+  function applyUiEnvPatch(patch: Record<string, string>) {
     if (!selected) return;
-    await runWorkflowInteractive(selected.id);
+    selected.env = { ...(selected.env ?? {}), ...patch };
+    for (const st of selected.steps) {
+      if (st.type === "env" && st.vars) {
+        for (const [k, v] of Object.entries(patch)) {
+          if (Object.prototype.hasOwnProperty.call(st.vars, k)) {
+            st.vars[k] = v;
+          }
+        }
+      }
+    }
+  }
+
+  const SAMPLE_UI_HTML = `<div class="card">
+  <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+    <div>
+      <h3 id="wf-title" style="margin:0;">工具面板</h3>
+      <p id="wf-desc" class="hint" style="margin:2px 0 0;">表单支持动态联动，点击运行后将参数实时传入工作流。</p>
+    </div>
+    <span id="status-badge" class="badge">就绪</span>
+  </div>
+  <div class="grid-2">
+    <div class="field">
+      <label for="mode">执行模式（动态联动）</label>
+      <select id="mode">
+        <option value="quick">快速模式</option>
+        <option value="custom">自定义目录模式</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="target">目标名称（{{env.TARGET}}）</label>
+      <input id="target" placeholder="例如：release" />
+    </div>
+  </div>
+  <div id="custom-box" class="field" style="display:none;">
+    <label for="out-dir">输出目录（{{env.OUT_DIR}}）</label>
+    <div class="row">
+      <input id="out-dir" style="flex:1;" placeholder="选择或输入目录路径" />
+      <button id="pick-btn" class="btn sm" type="button">📁 选择目录</button>
+    </div>
+  </div>
+  <div class="row" style="margin-top:8px;">
+    <button id="run-btn" class="btn primary" type="button">▶ 运行工作流</button>
+    <button id="stop-btn" class="btn danger" type="button" style="display:none;">■ 停止</button>
+    <button id="save-btn" class="btn" type="button">保存为默认参数</button>
+  </div>
+</div>
+<div class="card">
+  <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+    <span class="dim" style="font-size:0.88em;">实时输出</span>
+    <button id="copy-btn" class="btn sm" type="button">复制日志</button>
+  </div>
+  <pre id="log-box" style="min-height:120px;max-height:260px;">等待运行…</pre>
+</div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  function syncLinkage() {
+    $("custom-box").style.display = $("mode").value === "custom" ? "flex" : "none";
+  }
+  function collectEnv() {
+    return {
+      MODE: $("mode").value,
+      TARGET: $("target").value.trim(),
+      OUT_DIR: $("out-dir").value.trim(),
+    };
+  }
+  function setRunning(running) {
+    $("run-btn").disabled = running;
+    $("stop-btn").style.display = running ? "inline-flex" : "none";
+    $("status-badge").textContent = running ? "运行中…" : "就绪";
+    $("status-badge").className = running ? "badge accent" : "badge";
+  }
+  $("mode").addEventListener("change", syncLinkage);
+  $("pick-btn").addEventListener("click", async () => {
+    const dir = await window.shidrive.pickFolder("选择输出目录");
+    if (dir) $("out-dir").value = dir;
+  });
+  $("save-btn").addEventListener("click", async () => {
+    await window.shidrive.setEnv(collectEnv());
+    window.shidrive.toast("ok", "已保存为工作流默认参数");
+  });
+  $("run-btn").addEventListener("click", async () => {
+    $("log-box").textContent = "";
+    const env = collectEnv();
+    await window.shidrive.setEnv(env);
+    await window.shidrive.run(env);
+  });
+  $("stop-btn").addEventListener("click", () => window.shidrive.stop());
+  $("copy-btn").addEventListener("click", async () => {
+    await window.shidrive.copy($("log-box").textContent || "");
+    window.shidrive.toast("ok", "已复制日志");
+  });
+  window.shidrive.onStatus((st) => setRunning(!!st.running));
+  window.shidrive.onLog((_chunk, full) => {
+    $("log-box").textContent = full;
+    $("log-box").scrollTop = $("log-box").scrollHeight;
+  });
+  window.shidrive.getState().then((s) => {
+    $("wf-title").textContent = s.workflowName || "工具面板";
+    if (s.description) $("wf-desc").textContent = s.description;
+    const all = Object.assign({}, s.stepEnv, s.env);
+    if (all.MODE) $("mode").value = all.MODE;
+    if (all.TARGET) $("target").value = all.TARGET;
+    if (all.OUT_DIR || s.projectRoot) $("out-dir").value = all.OUT_DIR || s.projectRoot;
+    syncLinkage();
+    setRunning(!!s.running);
+  });
+<\/script>`;
+
+  function insertSampleUi() {
+    if (!selected) return;
+    selected.ui_html = SAMPLE_UI_HTML;
+    toast("ok", t("已插入示例自定义面板"));
   }
 
   async function stopRun() {
     if (!selected) return;
-    const rid = app.wfRunning[selected.id];
+    const wfId = selected.id;
+    const rid = app.wfRunning[wfId];
     if (!rid) return;
     try {
       await api.workflowStop(rid);
+      void refreshRuns(wfId, rid);
     } catch (e) {
       toast("error", String(e));
     }
@@ -164,8 +312,28 @@
   // ---------- steps / canvas ----------
   const NODE_W = 210;
   const NODE_H = 54;
-  // 端口上下分布：输入=顶部中点(y+0)，输出=底部中点(y+NODE_H)
+  // 端口上下分布：输入=顶部中点(y+0)，输出=底部中点(y+nodeH)
   const nodeW = (st: WorkflowStep) => (st.type === "note" || st.type === "env" ? 290 : NODE_W);
+
+  function estimateNodeH(st: WorkflowStep): number {
+    if ((st.type === "note" || st.type === "env") && st.h) return Math.max(NODE_H, st.h);
+    if (st.type === "env") {
+      const count = Object.keys(st.vars ?? {}).length;
+      return Math.max(NODE_H, 76 + count * 28);
+    }
+    if (st.type === "note") return 112;
+    if (st.type === "balloon" && st.message) return 72;
+    return NODE_H;
+  }
+
+  function nodeH(st: WorkflowStep, idx?: number): number {
+    void nodeMeasureRev;
+    if (canvasEl && idx !== undefined) {
+      const el = canvasEl.querySelector(`.node[data-index="${idx}"]`) as HTMLElement | null;
+      if (el && el.offsetHeight > 0) return el.offsetHeight;
+    }
+    return estimateNodeH(st);
+  }
 
   function ensurePositions(w: Workflow) {
     // 旧数据兼容：补齐气泡节点新字段的默认值
@@ -207,10 +375,22 @@
     } else if (type === "assistant") selected.steps.push({ type, name: "", message: "", timeout_sec: null, continue_on_error: false, ...base });
     else if (type === "delay") selected.steps.push({ type, name: "", seconds: 5, ...base });
     else if (type === "env") selected.steps.push({ type, name: "", vars: {}, ...base });
-    else if (type === "start") selected.steps.unshift({ type, name: "", ...{ x: 60, y: 20 } });
+    else if (type === "start") {
+      selected.steps.unshift({ type, name: "", ...{ x: 60, y: 20 } });
+      // unshift 后所有既有节点索引 +1，必须同步重映射已有连线并从开始节点连向原根节点
+      selected.edges = (selected.edges ?? []).map((e) => ({ from: e.from + 1, to: e.to + 1 }));
+      for (let k = 1; k < selected.steps.length; k++) {
+        if (selected.steps[k].type === "note" || selected.steps[k].type === "start") continue;
+        const hasIn = selected.edges.some((e) => e.to === k);
+        if (!hasIn) addEdge(selected, 0, k);
+      }
+      selectedStep = 0;
+      nodeDlg = 0;
+      return;
+    }
     else if (type === "note") selected.steps.push({ type, name: "", text: t("说明…"), ...base });
     else if (type === "balloon") selected.steps.push({ type, name: "", title: t("提醒"), message: "", click_action: "none", click_target: "", sound: false, ...base });
-    const idx = type === "start" ? 0 : selected.steps.length - 1;
+    const idx = selected.steps.length - 1;
     const source = selected.steps.findIndex((_, k) => k !== idx && !hasOutgoing(selected, k));
     if (source >= 0 && source !== idx) addEdge(selected, source, idx);
     selectedStep = idx;
@@ -364,9 +544,9 @@
     window.addEventListener("pointerup", onConnectUp, { once: true });
   }
 
-  // 正交折线：上游底部中点 → 垂直 → 水平 → 垂直 → 下游顶部中点（固定端口）
-  function edgePath(a: WorkflowStep, b: WorkflowStep): string {
-    const x1 = a.x + nodeW(a) / 2, y1 = a.y + NODE_H, x2 = b.x + nodeW(b) / 2, y2 = b.y;
+  // 正交折线：上游底部中点 → 垂直 → 水平 → 垂直 → 下游顶部中点（按实际节点高度）
+  function edgePath(a: WorkflowStep, b: WorkflowStep, fromIdx?: number): string {
+    const x1 = a.x + nodeW(a) / 2, y1 = a.y + nodeH(a, fromIdx), x2 = b.x + nodeW(b) / 2, y2 = b.y;
     if (Math.abs(x1 - x2) < 2) return `M ${x1} ${y1} L ${x2} ${y2}`;
     const my = Math.round((y1 + y2) / 2);
     return `M ${x1} ${y1} L ${x1} ${my} L ${x2} ${my} L ${x2} ${y2}`;
@@ -376,13 +556,13 @@
   // 避免「看起来没有连线、实际却会依次执行」的错觉（Agent 创建的工作流常见）
   const implicitEdges = $derived.by(() => {
     if (!selected || selected.edges.length || selected.steps.length < 2) return [];
-    return selected.steps.slice(1).map((st, k) => edgePath(selected.steps[k], st));
+    return selected.steps.slice(1).map((st, k) => edgePath(selected.steps[k], st, k));
   });
   const edges = $derived.by(() => {
     if (!selected) return [];
     return selected.edges
       .filter((e) => e.from < selected.steps.length && e.to < selected.steps.length)
-      .map((e) => ({ e, d: edgePath(selected.steps[e.from], selected.steps[e.to]) }));
+      .map((e) => ({ e, d: edgePath(selected.steps[e.from], selected.steps[e.to], e.from) }));
   });
 
   // ---------- context menus ----------
@@ -469,19 +649,25 @@
     // 累加块宽+间隙得到行宽，围绕同一中心对称摆放——单链的中线自然对齐，
     // 并行行的中心与上一行的中心重合，开始节点随全局中心定位。
     const GAP = 70;
+    const V_GAP = 76;
     const layers = Object.keys(perLayer).map(Number).sort((a, b) => a - b);
     const rowWidth = (idxs: number[]) =>
       idxs.reduce((acc, i) => acc + nodeW(w.steps[i]), 0) + (idxs.length - 1) * GAP;
     const maxRow = Math.max(...layers.map((d) => rowWidth(perLayer[d])));
+    let y = 40;
     layers.forEach((d) => {
       const idxs = perLayer[d];
       const rowW = rowWidth(idxs);
       let x = 60 + Math.round((maxRow - rowW) / 2);
+      let layerH = NODE_H;
       idxs.forEach((i) => {
+        const h = nodeH(w.steps[i], i);
+        if (h > layerH) layerH = h;
         w.steps[i].x = x;
-        w.steps[i].y = 40 + d * (NODE_H + 90);
+        w.steps[i].y = y;
         x += nodeW(w.steps[i]) + GAP;
       });
+      y += layerH + V_GAP;
     });
   }
 
@@ -586,26 +772,63 @@
     };
   });
 
+  // 监听节点实际尺寸变化（如变量增删、注释拉伸），实时刷新连线底部端口
+  $effect(() => {
+    const el = canvasEl;
+    const count = selected?.steps.length ?? 0;
+    if (!el || !count) return;
+    const ro = new ResizeObserver(() => {
+      nodeMeasureRev += 1;
+    });
+    const nodes = el.querySelectorAll(".node");
+    nodes.forEach((n) => ro.observe(n));
+    return () => ro.disconnect();
+  });
+
   // wf://log 与 wf://status 的监听在 events.ts 全局注册（切页不丢状态）。
-  // 这里只做视图联动：新运行展开日志；运行结束后刷新历史。
+  // 这里做视图联动：新运行立即刷新历史并展开日志；运行结束/停止后再次刷新历史。
   let prevRunId: string | null = null;
   $effect(() => {
     const wfId = app.workflowSelected;
     const cur = wfId ? app.wfRunning[wfId] ?? null : null;
-    if (cur) {
+    if (cur && wfId) {
       openRun = cur;
+      if (cur !== prevRunId) {
+        void refreshRuns(wfId, cur);
+      }
     } else if (prevRunId && wfId) {
-      void api
-        .runsList(wfId)
-        .then((rs) => {
-          runs = rs;
-          const r = rs.find((x) => x.id === prevRunId);
-          if (r && !app.wfLiveLogs[r.id]) app.wfLiveLogs[r.id] = r.log;
-        })
-        .catch(() => {});
+      void refreshRuns(wfId, prevRunId);
     }
     prevRunId = cur;
   });
+
+  // 切换展开的运行记录时重置“贴底跟随”并滚到最新日志底部
+  $effect(() => {
+    const rid = openRun;
+    if (!rid) return;
+    rlogPinned = true;
+    void tick().then(() => {
+      if (rlogEl && rlogPinned) rlogEl.scrollTop = rlogEl.scrollHeight;
+    });
+  });
+
+  // 长日志输出时，只要用户停留在底部附近就自动贴底滚动
+  const activeRunLog = $derived.by(() => {
+    if (!openRun) return "";
+    return app.wfLiveLogs[openRun] ?? runs.find((x) => x.id === openRun)?.log ?? "";
+  });
+  $effect(() => {
+    void activeRunLog;
+    if (!openRun || !rlogPinned) return;
+    void tick().then(() => {
+      if (rlogEl && rlogPinned) rlogEl.scrollTop = rlogEl.scrollHeight;
+    });
+  });
+
+  function onRunLogScroll(e: Event) {
+    const el = e.currentTarget as HTMLPreElement;
+    rlogPinned = el.scrollHeight - el.scrollTop - el.clientHeight <= 28;
+  }
 </script>
 
 <div class="wfview">
@@ -696,7 +919,7 @@
           {#if running}
             <button class="btn danger" onclick={stopRun}>■ {t("停止")}</button>
           {:else}
-            <button class="btn primary" onclick={runNow}>▶ {t("运行")}</button>
+            <button class="btn primary" onclick={() => void runNow()}>▶ {t("运行")}</button>
           {/if}
           <button class="btn" onclick={save}>{t("保存")}</button>
           <button class="btn danger" onclick={del}>{t("删除")}</button>
@@ -705,16 +928,74 @@
         <div class="canvas-row">
           <div class="canvas-col">
             <div class="canvas-toolbar">
+              <div class="mode-tabs" role="tablist">
+                <button class="mode-tab" class:active={viewMode === "ui"} onclick={() => (viewMode = "ui")}>
+                  🧰 {t("工具面板")}{#if hasCustomUi}<span class="dot-on"></span>{/if}
+                </button>
+                <button class="mode-tab" class:active={viewMode === "canvas"} onclick={() => (viewMode = "canvas")}>
+                  🧩 {t("画布编排")}
+                </button>
+                <button class="mode-tab" class:active={viewMode === "code"} onclick={() => (viewMode = "code")}>
+                  {"</>"} {t("面板源码")}
+                </button>
+              </div>
               <span class="spacer"></span>
-              <button class="btn sm" onclick={() => addStep("start")}>🚩 {t("开始")}</button>
-              <button class="btn sm" onclick={() => addStep("note")}>📝 {t("注释")}</button>
-              <button class="btn sm" onclick={() => addStep("shell")}>＋ {t("命令")}</button>
-              <button class="btn sm" onclick={() => addStep("agent")}>＋ Agent</button>
-              <button class="btn sm" onclick={() => addStep("assistant")} title={t("交给全局助手：相当于给助手发一条消息")}>💬 {t("助手")}</button>
-              <button class="btn sm" onclick={() => addStep("delay")}>＋ {t("等待")}</button>
-              <button class="btn sm" onclick={() => addStep("env")}>＋ {t("变量")}</button>
-              <button class="btn sm" onclick={() => addStep("balloon")}>🔔 {t("气泡")}</button>
+              {#if viewMode === "canvas"}
+                <button class="btn sm" onclick={() => addStep("start")}>🚩 {t("开始")}</button>
+                <button class="btn sm" onclick={() => addStep("note")}>📝 {t("注释")}</button>
+                <button class="btn sm" onclick={() => addStep("shell")}>＋ {t("命令")}</button>
+                <button class="btn sm" onclick={() => addStep("agent")}>＋ Agent</button>
+                <button class="btn sm" onclick={() => addStep("assistant")} title={t("交给全局助手：相当于给助手发一条消息")}>💬 {t("助手")}</button>
+                <button class="btn sm" onclick={() => addStep("delay")}>＋ {t("等待")}</button>
+                <button class="btn sm" onclick={() => addStep("env")}>＋ {t("变量")}</button>
+                <button class="btn sm" onclick={() => addStep("balloon")}>🔔 {t("气泡")}</button>
+              {:else if viewMode === "code"}
+                <button class="btn sm" onclick={insertSampleUi}>✨ {t("插入联动模板")}</button>
+                <button class="btn sm primary" onclick={() => (viewMode = "ui")}>👁 {t("预览面板")}</button>
+                {#if hasCustomUi}
+                  <button class="btn sm danger" onclick={() => { if (selected) selected.ui_html = ""; }}>{t("清空")}</button>
+                {/if}
+              {/if}
             </div>
+            {#if viewMode === "ui"}
+              {#if hasCustomUi}
+                {#key selected.id}
+                  <WorkflowUiHost
+                    workflow={selected}
+                    projectRoot={project?.root_path ?? ""}
+                    {running}
+                    runId={app.wfRunning[selected.id] ?? openRun}
+                    runStatus={running ? "running" : (runs.find((r) => r.id === openRun)?.status ?? runs[0]?.status ?? "idle")}
+                    {runs}
+                    liveLog={activeRunLog}
+                    onRun={runNow}
+                    onStop={stopRun}
+                    onSetEnv={applyUiEnvPatch}
+                  />
+                {/key}
+              {:else}
+                <div class="ui-empty">
+                  <div class="ui-empty-title">🧰 {t("尚未配置自定义工具面板")}</div>
+                  <p class="hint">{t("你可以让 Agent 通过 MCP（ui_theme_get + workflow_update 的 ui_html）为该工作流生成贴合当前主题的联动表单/小工具，或直接插入示例模板体验。")}</p>
+                  <div class="row" style="justify-content:center;margin-top:8px;">
+                    <button class="btn primary" onclick={() => { insertSampleUi(); viewMode = "ui"; }}>✨ {t("生成联动示例面板")}</button>
+                    <button class="btn" onclick={() => (viewMode = "code")}>{"</>"} {t("手动编写面板源码")}</button>
+                  </div>
+                </div>
+              {/if}
+            {:else if viewMode === "code"}
+              <div class="ui-code-wrap">
+                <div class="hint ui-code-hint">
+                  {t("支持纯 HTML / CSS / JS，自动继承使驾当前主题 CSS 变量（var(--bg-panel) / var(--accent) 等），通过 window.shidrive（getState / setEnv / run / stop / pickFolder / onLog / onStatus）与工作流联动。")}
+                </div>
+                <textarea
+                  class="ui-code-editor mono"
+                  spellcheck="false"
+                  placeholder={t("粘贴或让 Agent 生成工作流自定义交互面板 HTML…")}
+                  bind:value={() => selected!.ui_html ?? "", (v: string) => (selected!.ui_html = v)}
+                ></textarea>
+              </div>
+            {:else}
             <div
               class="canvas"
               role="application"
@@ -749,7 +1030,7 @@
                   {@const a = selected.steps[connecting]}
                   <path
                     class="edge connecting"
-                    d="M {a.x + nodeW(a) / 2} {a.y + NODE_H} L {mouse.x} {mouse.y}"
+                    d="M {a.x + nodeW(a) / 2} {a.y + nodeH(a, connecting)} L {mouse.x} {mouse.y}"
                   />
                 {/if}
               </svg>
@@ -826,6 +1107,7 @@
                 </div>
               {/each}
             </div>
+            {/if}
           </div>
 
           <aside class="runs-col">
@@ -841,7 +1123,7 @@
                       <span class="rtime">{r.started_at.slice(5, 16)} · {t(r.trigger === "manual" ? "手动" : "定时")}</span>
                     </button>
                     {#if openRun === r.id}
-                      <pre class="rlog">{(app.wfLiveLogs[r.id] ?? r.log) || t("（暂无日志）")}</pre>
+                      <pre class="rlog" bind:this={rlogEl} onscroll={onRunLogScroll}>{(app.wfLiveLogs[r.id] ?? r.log) || t("（暂无日志）")}</pre>
                     {/if}
                   </div>
                 {:else}
@@ -927,8 +1209,12 @@
             </div>
             <div class="field"><label>Agent</label>
               <select bind:value={st.agent_type}>
-                <option value="codex">Codex</option>
-                <option value="zcode">ZCode</option>
+                {#each app.agents as a (a.id)}
+                  <option value={a.id}>{a.name}</option>
+                {/each}
+                {#if st.agent_type && !app.agents.some((a) => a.id === st.agent_type)}
+                  <option value={st.agent_type}>{st.agent_type}</option>
+                {/if}
               </select>
             </div>
             <div class="field grow"><label>{t("会话 ID（留空=新建临时会话）")}</label><input bind:value={st.session_id} placeholder={t("留空 = 临时会话")} /></div>
@@ -1153,6 +1439,87 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+  }
+  .mode-tabs {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-soft);
+    border-radius: calc(var(--radius) * 0.8);
+    padding: 2px;
+    gap: 2px;
+  }
+  .mode-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: calc(var(--radius) * 0.65);
+    font-size: 0.84em;
+    color: var(--text-dim);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .mode-tab:hover {
+    color: var(--text);
+  }
+  .mode-tab.active {
+    background: var(--bg-elev2);
+    color: var(--text);
+    font-weight: 500;
+  }
+  .dot-on {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .ui-empty {
+    flex: 1;
+    min-height: 360px;
+    background: var(--bg-panel);
+    border: 1px dashed var(--border);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 28px;
+    text-align: center;
+  }
+  .ui-empty-title {
+    font-size: 1.02em;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .ui-code-wrap {
+    flex: 1;
+    min-height: 380px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ui-code-hint {
+    padding: 8px 10px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-soft);
+    border-radius: calc(var(--radius) * 0.75);
+    line-height: 1.45;
+  }
+  .ui-code-editor {
+    flex: 1;
+    min-height: 340px;
+    resize: none;
+    background: var(--code-bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    font-size: 0.86em;
+    line-height: 1.5;
   }
   .hint {
     color: var(--text-faint);

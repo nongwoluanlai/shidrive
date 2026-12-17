@@ -173,11 +173,20 @@ export function subscribe(onEvent: EventHandler, onState: (connected: boolean) =
     es.onopen = () => onState(true);
     es.onerror = () => {
       onState(false);
-      // 服务端返回非 200（例如 401）时浏览器不会自动重连：手动退避重连
+      // 服务端返回非 200（例如 401）时浏览器不会自动重连：先探测登录态，已失效则立刻回登录页
       if (es && es.readyState === EventSource.CLOSED) {
         es.close();
         es = null;
-        retryTimer = setTimeout(open, 4000);
+        void api.me().then((me) => {
+          if (closed) return;
+          if (!me.authed) {
+            onUnauthorized?.();
+            return;
+          }
+          retryTimer = setTimeout(open, 4000);
+        }).catch(() => {
+          if (!closed) retryTimer = setTimeout(open, 4000);
+        });
       }
     };
     for (const n of names) {

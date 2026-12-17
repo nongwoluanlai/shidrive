@@ -71,11 +71,19 @@
     }
   }
 
-  // 实时日志
+  // 实时日志（按 wfLogRev 追踪增量，避免 400KB 截断回 300KB 后长度变短导致冻结）
+  let lastLogRev = -1;
+  let lastLogRunId = "";
   $effect(() => {
     if (!runId) return;
+    if (runId !== lastLogRunId) {
+      lastLogRunId = runId;
+      lastLogRev = -1;
+    }
+    const rev = ui.wfLogRev[runId] ?? 0;
     const live = ui.wfLogs[runId];
-    if (live !== undefined && live.length >= runLog.length) {
+    if (live !== undefined && rev !== lastLogRev && (rev > 0 || live.length >= runLog.length)) {
+      lastLogRev = rev;
       const atBottom = !logEl || logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 60;
       runLog = live;
       if (atBottom) void tick().then(() => { if (logEl) logEl.scrollTop = logEl.scrollHeight; });

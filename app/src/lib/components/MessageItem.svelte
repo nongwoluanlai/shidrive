@@ -2,9 +2,10 @@
   import { md } from "../markdown";
   import type { DisplayItem } from "../state.svelte";
   import { api } from "../ipc";
-  import { toast, currentProject } from "../state.svelte";
+  import { toast, currentProject, formatDisplayTime } from "../state.svelte";
   import { t as tr } from "../i18n";
   import { localLinkPath } from "../markdown";
+  import { tryOpenChatFileLink } from "../preview-file";
 
   let { item }: { item: DisplayItem } = $props();
 
@@ -101,6 +102,7 @@
   let ctxMenu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
 
   function onBubbleClick(e: MouseEvent) {
+    if (tryOpenChatFileLink(e.target as Element, e)) return;
     if ((e.target as Element).closest?.("a[href]")) e.preventDefault();
   }
 
@@ -141,12 +143,24 @@
 
 {#if item.kind === "user"}
   <div class="row user">
-    <div class="bubble user-bubble content" onclick={onBubbleClick} ondblclick={onBubbleDblclick} oncontextmenu={onBubbleContext}>{@html html}</div>
+    <div class="user-col">
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div class="bubble user-bubble content" onclick={onBubbleClick} ondblclick={onBubbleDblclick} oncontextmenu={onBubbleContext}>{@html html}</div>
+      {#if item.time}
+        <div class="msg-time user-time" title={item.time}>{formatDisplayTime(item.time)}</div>
+      {/if}
+    </div>
   </div>
 {:else if item.kind === "assistant"}
   <div class="row">
     <div class="avatar ai">AI</div>
-    <div class="bubble ai-bubble content" class:streaming={item.streaming} onclick={onBubbleClick} ondblclick={onBubbleDblclick} oncontextmenu={onBubbleContext}>{@html html}</div>
+    <div class="ai-col">
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div class="bubble ai-bubble content" class:streaming={item.streaming} onclick={onBubbleClick} ondblclick={onBubbleDblclick} oncontextmenu={onBubbleContext}>{@html html}</div>
+      {#if !item.streaming && item.time}
+        <div class="msg-time" title={item.time}>{formatDisplayTime(item.time)}</div>
+      {/if}
+    </div>
   </div>
 {:else if item.kind === "thought"}
   <div class="row">
@@ -190,12 +204,13 @@
             <span>{toolIcon(t.kind)} {t.title ?? t.kind ?? tr("工具调用")}</span>
             <span class="meta">
               {#if t.locations?.length}
-                {#each t.locations.slice(0, 2) as loc (loc.path + (loc.line ?? ""))}
+                {#each t.locations.slice(0, 2) as loc, li (`${loc.path}:${loc.line ?? ""}:${li}`)}
                   <a
                     href="#"
                     title={loc.path}
                     onclick={(e) => {
                       e.preventDefault();
+                      e.stopPropagation();
                       void openLocation(loc.path);
                     }}>📍{loc.path.split(/[\\/]/).pop()}</a
                   >
@@ -228,6 +243,31 @@
   }
   .row.user {
     justify-content: flex-end;
+  }
+  .user-col,
+  .ai-col {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-width: min(78%, 860px);
+    min-width: 0;
+  }
+  .user-col {
+    align-items: flex-end;
+  }
+  .user-col .bubble,
+  .ai-col .bubble {
+    max-width: 100%;
+  }
+  .msg-time {
+    font-size: 0.76em;
+    color: var(--text-dim);
+    opacity: 0.78;
+    padding: 0 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .user-time {
+    text-align: right;
   }
   .avatar {
     width: 28px;
@@ -377,8 +417,11 @@
     background: none;
     padding: 0;
   }
-  .content :global(a) {
+  .content :global(a),
+  .content :global(.md-file) {
     color: var(--accent);
+    text-decoration: underline;
+    cursor: pointer;
   }
   .content :global(blockquote) {
     border-left: 3px solid var(--accent);
@@ -404,9 +447,11 @@
   .user-bubble :global(code) {
     background: rgba(255, 255, 255, 0.18);
   }
-  .user-bubble :global(a) {
+  .user-bubble :global(a),
+  .user-bubble :global(.md-file) {
     color: inherit;
     text-decoration: underline;
+    cursor: pointer;
   }
   .user-bubble :global(li::marker),
   .user-bubble :global(ol > li::marker) {

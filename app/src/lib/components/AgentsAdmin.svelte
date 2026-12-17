@@ -5,7 +5,8 @@
   // Svelte 的 state_unsafe_mutation，导致展开/上移下移整块渲染中断失效。
   import { app, toast } from "../state.svelte";
   import { api } from "../ipc";
-  import type { AgentEnvStatusItem, ShidriveAgentConfig, ShidriveAgentConfigView } from "../types";
+  import AgyUsageView from "./AgyUsageView.svelte";
+  import type { AgentEnvStatusItem, AntigravityUsageResult, ShidriveAgentConfig, ShidriveAgentConfigView } from "../types";
 
   let {
     registry = $bindable([] as AgentEnvStatusItem[]),
@@ -19,6 +20,7 @@
     command: string;
     args: string;
     env: string;
+    proxy: string;
   }
   let expanded = $state<string | null>(null);
   let busy = $state<string | null>(null);
@@ -41,7 +43,7 @@
 
   // 渲染期只读；缺省草稿不写状态，交给下方 $effect 补齐
   function draftOf(r: AgentEnvStatusItem): Draft {
-    return drafts[r.id] ?? { command: r.manual_command ?? "", args: "", env: "" };
+    return drafts[r.id] ?? { command: r.manual_command ?? "", args: "", env: "", proxy: "" };
   }
 
   // 挂载时拉启用顺序与注册表（默认 tab 即 Agent 管理时也必须加载）
@@ -65,16 +67,29 @@
       .filter(([k]) => !DIR_ENV_TARGETS[k]?.api)
       .map(([k, v]) => `${k}=${v}`)
       .join("\n");
-    drafts[id] = { command: r?.manual_command ?? "", args: "", env: autoEnv };
+    const initSnap = { command: r?.manual_command ?? "", args: "", env: autoEnv, proxy: "" };
+    drafts[id] = { ...initSnap };
     void api
       .agentConfigGet(id)
       .then((l) => {
+        const cur = drafts[id];
+        // 若用户在异步拉取期间已经修改了草稿，不覆盖用户的输入
+        if (
+          cur &&
+          (cur.command !== initSnap.command ||
+            cur.args !== initSnap.args ||
+            cur.env !== initSnap.env ||
+            cur.proxy !== initSnap.proxy)
+        ) {
+          return;
+        }
         drafts[id] = {
           command: l.command ?? "",
           args: (l.args ?? []).join("\n"),
           env: l.env && Object.keys(l.env).length
             ? Object.entries(l.env ?? {}).map(([k, v]) => `${k}=${v}`).join("\n")
             : autoEnv,
+          proxy: l.proxy ?? "",
         };
       })
       .catch(() => {});
@@ -176,6 +191,73 @@
     }
   }
 
+  let agyBusy = $state<"" | "proxy" | "usage">("");
+  let agyUsage = $state<AntigravityUsageResult | null>(null);
+  let agySkipPerms = $state(false);
+  let agySkipLoaded = $state(false);
+
+  $effect(() => {
+    if (expanded !== "antigravity" || agySkipLoaded) return;
+    agySkipLoaded = true;
+    void api
+      .settingsGet("antigravity.skip_permissions")
+      .then((v) => {
+        agySkipPerms = v === "1";
+      })
+      .catch(() => {});
+  });
+
+  async function toggleAgySkipPerms(next: boolean) {
+    agySkipPerms = next;
+    try {
+      await api.settingsSet("antigravity.skip_permissions", next ? "1" : "0");
+      await api.acpDisconnect("antigravity").catch(() => {});
+      toast("ok", next ? t("已开启 Antigravity 完全允许模式（下次连接生效）") : t("已关闭 Antigravity 完全允许模式（下次连接生效）"));
+    } catch (e) {
+      toast("error", String(e));
+    }
+  }
+
+  async function agyInstallProxy() {
+    agyBusy = "proxy";
+    try {
+      toast("info", t("正在下载安装 Antigravity 代理组件（agy-acp-proxy）…"));
+      const msg = await api.acpAntigravityProxyInstall();
+      toast("ok", msg);
+      await loadRegistry();
+    } catch (e) {
+      toast("error", String(e));
+    } finally {
+      agyBusy = "";
+    }
+  }
+
+  async function agyLogin() {
+    try {
+      await api.acpAntigravityLogin();
+      toast("info", t("已打开 CMD 窗口执行 Antigravity 登录（已自动应用代理配置）"));
+    } catch (e) {
+      toast("error", String(e));
+    }
+  }
+
+  async function agyCheckUsage() {
+    agyBusy = "usage";
+    try {
+      const res = await api.acpAntigravityUsage();
+      agyUsage = res;
+      if (res.needLogin) {
+        toast("warn", t("尚未登录 Antigravity：请先点击「登录 Antigravity」完成认证"));
+      } else if (!res.ok) {
+        toast("warn", res.rawText || t("查询配额失败"));
+      }
+    } catch (e) {
+      toast("error", String(e));
+    } finally {
+      agyBusy = "";
+    }
+  }
+
   async function uninstall(r: AgentEnvStatusItem) {
     if (!r.npm) return;
     busy = r.id;
@@ -196,7 +278,7 @@
 
   // ---- 内置 ShiDrive Agent：OpenAI 兼容接口配置 ----
   let sdView = $state<ShidriveAgentConfigView | null>(null);
-  let sdDraft = $state<{ base_url: string; model: string; models: string; max_steps: string; desktop_tools: boolean; vision: boolean }>({ base_url: "", model: "", models: "", max_steps: "", desktop_tools: false, vision: true });
+  let sdDraft = $state<{ base_url: string; model: string; models: string; max_steps: string; desktop_tools: boolean; vision: boolean; ask_mode: boolean }>({ base_url: "", model: "", models: "", max_steps: "", desktop_tools: false, vision: true, ask_mode: false });
   let sdKey = $state("");
   let sdShowKey = $state(false);
   let sdModels = $state<string[]>([]);
@@ -208,7 +290,7 @@
       .shidriveAgentConfigGet()
       .then((v) => {
         sdView = v;
-        sdDraft = { base_url: v.base_url, model: v.model, models: v.models, max_steps: v.max_steps ? String(v.max_steps) : "", desktop_tools: !!v.desktop_tools, vision: v.vision !== false };
+        sdDraft = { base_url: v.base_url, model: v.model, models: v.models, max_steps: v.max_steps ? String(v.max_steps) : "", desktop_tools: !!v.desktop_tools, vision: v.vision !== false, ask_mode: !!v.ask_mode };
       })
       .catch((e) => toast("error", String(e)));
   });
@@ -241,11 +323,12 @@
         temperature: sdView?.temperature ?? null,
         desktop_tools: sdDraft.desktop_tools,
         vision: sdDraft.vision,
+        ask_mode: sdDraft.ask_mode,
       };
       await api.shidriveAgentConfigSet(config, clearKey ? "" : sdKey.trim() || null);
       sdKey = "";
       sdView = await api.shidriveAgentConfigGet();
-      sdDraft = { base_url: sdView.base_url, model: sdView.model, models: sdView.models, max_steps: sdView.max_steps ? String(sdView.max_steps) : "", desktop_tools: !!sdView.desktop_tools, vision: sdView.vision !== false };
+      sdDraft = { base_url: sdView.base_url, model: sdView.model, models: sdView.models, max_steps: sdView.max_steps ? String(sdView.max_steps) : "", desktop_tools: !!sdView.desktop_tools, vision: sdView.vision !== false, ask_mode: !!sdView.ask_mode };
       toast("ok", sdView.configured ? t("已保存，ShiDrive Agent 可以使用了") : t("已保存（还需填写接口地址与模型）"));
       await loadRegistry();
     } catch (e) {
@@ -264,10 +347,16 @@
     }
     try {
       const hasEnv = Object.keys(env).length > 0;
+      const proxy = d.proxy.trim();
       await api.agentConfigSet(
         r.id,
-        d.command.trim() || hasEnv || d.args.trim()
-          ? { command: d.command.trim(), args: d.args.split("\n").map((x) => x.trim()).filter(Boolean), env }
+        d.command.trim() || hasEnv || d.args.trim() || proxy
+          ? {
+              command: d.command.trim(),
+              args: d.args.split("\n").map((x) => x.trim()).filter(Boolean),
+              env,
+              ...(proxy ? { proxy } : {}),
+            }
           : null,
       );
       toast("ok", t("已保存配置，连接已重置"));
@@ -278,7 +367,7 @@
   }
 
   function clearConfig(r: AgentEnvStatusItem) {
-    drafts[r.id] = { command: "", args: "", env: "" };
+    drafts[r.id] = { command: "", args: "", env: "", proxy: "" };
     void saveConfig(r);
   }
 
@@ -336,6 +425,7 @@
       command: l?.command ?? r.manual_command ?? "",
       args: (l?.args ?? []).join("\n"),
       env: Object.entries(l?.env ?? {}).map(([k, v]) => `${k}=${v}`).join("\n"),
+      proxy: l?.proxy ?? "",
     };
   }
 
@@ -481,7 +571,7 @@
             {#if r.id === "shidrive"}
               <span class="badge {r.adapter_ready ? 'ok' : 'warn'}">{r.adapter_ready ? t("已配置") : t("待配置接口")}</span>
             {:else if !r.npm}
-              <span class="badge {r.manual_command ? 'ok' : 'warn'}">{r.manual_command ? t("已配置命令") : t("待配置命令")}</span>
+              <span class="badge {r.adapter_ready || r.manual_command ? 'ok' : 'warn'}">{r.manual_command ? t("已配置命令") : r.adapter_ready ? t("已自动检测") : t("待配置命令")}</span>
             {:else if r.adapter_ready}
               <span class="badge ok">{t("适配器就绪")}</span>
             {:else}
@@ -526,11 +616,12 @@
                 <div class="field"><label for="sd-steps">{t("单轮最大工具步数（可选，默认 60）")}</label>
                   <input id="sd-steps" class="mono" inputmode="numeric" bind:value={sdDraft.max_steps} placeholder="60" />
                 </div>
+                <label class="sd-check"><input type="checkbox" bind:checked={sdDraft.ask_mode} /> {t("新建会话默认使用询问模式（修改文件 / 执行命令前请求确认；默认关闭=自动执行，会话中也可在输入框上方随时切换模式与思考等级）")}</label>
                 <label class="sd-check"><input type="checkbox" bind:checked={sdDraft.desktop_tools} /> {t("电脑操作：查找 / 打开程序、切换窗口、截图看屏幕、鼠标点击、键盘输入（询问模式下点击和输入前会确认；仅 Windows）")}</label>
                 {#if sdDraft.desktop_tools}<label class="sd-check"><input type="checkbox" bind:checked={sdDraft.vision} /> {t("模型支持读图（截图按 OpenAI 格式以 base64 发送；接口不支持时自动改为不发图）")}</label>{/if}
                 <div class="rowbtns">
                   <button class="btn sm primary" disabled={!!sdBusy} onclick={() => sdSave()}>{sdBusy === "save" ? t("保存中…") : t("保存")}</button>
-                  <span class="pend">{t("保存后立即生效（会重置当前连接）。模式：询问（改文件 / 执行命令前确认）、自动、只读，可在会话页切换。")}</span>
+                  <span class="pend">{t("保存后立即生效（会重置当前连接）。模型、执行模式（自动/询问/只读）与思考等级均可在会话输入框上方随时切换。")}</span>
                 </div>
               {/if}
             {:else}
@@ -593,19 +684,58 @@
                 <span class="pend">{t("在新终端运行 pi（/login 或配置模型提供商），配置与终端 pi 共用 ~/.pi/agent")}</span>
               </div>
             {/if}
+            {#if r.id === "antigravity"}
+              {@const ap = r.agy_proxy}
+              <div class="cfg-line agy-actions">
+                <span class="badge {ap?.installed ? 'ok' : 'warn'}">
+                  {ap?.installed ? t("代理组件就绪{ver}", { ver: ap.version ? ` (${ap.version})` : "" }) : t("未安装代理组件")}
+                </span>
+                <button class="btn sm" disabled={!!agyBusy} onclick={agyInstallProxy}>
+                  {agyBusy === "proxy" ? t("安装中…") : ap?.installed ? t("更新代理组件") : t("安装代理组件")}
+                </button>
+                <button class="btn sm primary" disabled={!r.adapter_ready} onclick={agyLogin}>
+                  🔑 {t("登录 Antigravity")}
+                </button>
+                <button class="btn sm" disabled={!r.adapter_ready || !!agyBusy} onclick={agyCheckUsage}>
+                  {agyBusy === "usage" ? t("查询中…") : "📊 " + t("查询配额")}
+                </button>
+              </div>
+              <p class="help-text">{t("已内置 yuaotian/antigravity-proxy 代理引擎（后台静默注入无弹窗），无需 TUN 模式即可让 agy acp / 登录 / 配额查询稳定走 HTTP 或 SOCKS5 代理（自动排除本机 MCP）。未单独填写下方代理时将自动复用「环境与路径」里的全局网络代理；填 direct 可强制直连。")}</p>
+              <label class="sd-check">
+                <input
+                  type="checkbox"
+                  checked={agySkipPerms}
+                  onchange={(e) => void toggleAgySkipPerms((e.currentTarget as HTMLInputElement).checked)}
+                />
+                <span>⚡ {t("完全允许模式（--dangerously-skip-permissions，类似客户端 Turbo：自动批准全部工具/命令权限，不弹窗确认；切换后将重置当前连接）")}</span>
+              </label>
+              {#if agyUsage}
+                <div class="agy-usage-card">
+                  <div class="agy-usage-head">
+                    <span class="agy-usage-title">📊 {t("Antigravity 账号配额")}</span>
+                    <span class="spacer"></span>
+                    <button class="btn ghost sm" disabled={!!agyBusy} onclick={agyCheckUsage}>{agyBusy === "usage" ? t("查询中…") : t("刷新")}</button>
+                  </div>
+                  <AgyUsageView data={agyUsage} onLogin={agyLogin} />
+                </div>
+              {/if}
+            {/if}
             {#if DIR_ENV_TARGETS[r.id]}
               <div class="cfg-line">
                 <button class="btn sm" onclick={() => fillFromInstallDir(r)}>{t("从安装目录填充")}</button>
                 <span class="pend">{t("输入软件安装目录，自动推导环境变量")}</span>
               </div>
             {/if}
-            <div class="field"><label>{t("命令（{hint}）", { hint: r.npm ? t("覆盖自动检测，留空=自动") : t("必填：可执行文件完整路径") })}</label>
-              <input value={draftOf(r).command} oninput={(e) => (drafts[r.id] = { ...draftOf(r), command: (e.target as HTMLInputElement).value })} placeholder={r.npm ? t("留空自动") : r.id === "cursor" ? "…\\dist-package\\cursor-agent.cmd" : "…\\opencode.exe"} />
+            <div class="field"><label>{t("命令（{hint}）", { hint: r.npm || r.adapter_ready ? t("覆盖自动检测，留空=自动") : t("必填：可执行文件完整路径") })}</label>
+              <input value={draftOf(r).command} oninput={(e) => (drafts[r.id] = { ...draftOf(r), command: (e.target as HTMLInputElement).value })} placeholder={r.adapter_path && !r.manual_command ? t("已自动检测：{path}（留空即使用）", { path: r.adapter_path }) : r.npm ? t("留空自动") : r.id === "cursor" ? "…\\dist-package\\cursor-agent.cmd" : r.id === "antigravity" ? "…\\agy\\bin\\agy.exe" : "…\\opencode.exe"} />
             </div>
             {#if !r.npm}
               <p class="help-text">{t("参数留空时自动使用 acp；填写参数时按完整参数执行。")}</p>
             {/if}
             <div class="field"><label>{t("参数（每行一个，一般留空）")}</label><textarea rows="2" class="mono" value={draftOf(r).args} oninput={(e) => (drafts[r.id] = { ...draftOf(r), args: (e.target as HTMLTextAreaElement).value })}></textarea></div>
+            <div class="field"><label>{t("HTTP 代理（可选：留空=跟随全局 ACP 代理 / direct=强制直连，自动排除本机 MCP）")}</label>
+              <input class="mono" value={draftOf(r).proxy} oninput={(e) => (drafts[r.id] = { ...draftOf(r), proxy: (e.target as HTMLInputElement).value })} placeholder="http://127.0.0.1:7890" />
+            </div>
             <div class="field"><label>{t("环境变量（每行 KEY=VALUE）")}</label><textarea rows="2" class="mono" value={draftOf(r).env} oninput={(e) => (drafts[r.id] = { ...draftOf(r), env: (e.target as HTMLTextAreaElement).value })}></textarea></div>
             <div class="rowbtns">
               <button class="btn sm primary" onclick={() => saveConfig(r)}>{t("保存配置")}</button>
@@ -621,6 +751,24 @@
 
 <style>
   .sd-check { display: flex; align-items: flex-start; gap: 6px; font-size: .9em; margin: 4px 0; line-height: 1.45; }
+  .agy-actions { flex-wrap: wrap; gap: 6px; }
+  .agy-usage-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-soft);
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .agy-usage-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 0.86em;
+  }
+  .agy-usage-title { font-weight: 600; color: var(--text); }
   .agents-admin {
     display: flex;
     flex-direction: column;

@@ -20,7 +20,10 @@ export async function stopAndWait(workflowId: string, runId: string, timeoutMs =
  * 手动运行工作流：若它正在运行，先弹窗询问「停止后重新运行 / 取消」。
  * force=true 时（↻ 重新执行）不询问，直接停止后重跑。返回是否已启动。
  */
-export async function runWorkflowInteractive(id: string, opts: { force?: boolean } = {}): Promise<boolean> {
+export async function runWorkflowInteractive(
+  id: string,
+  opts: { force?: boolean; envOverrides?: Record<string, string> } = {},
+): Promise<boolean> {
   try {
     const act = await api.activeRuns().catch(() => [] as [string, string, string, string][]);
     const r = act.find((x) => x[1] === id);
@@ -34,11 +37,11 @@ export async function runWorkflowInteractive(id: string, opts: { force?: boolean
         toast("error", t("停止超时：工作流仍在运行，请稍后再试"));
         return false;
       }
-      await api.workflowRun(id);
+      await api.workflowRun(id, opts.envOverrides);
       toast("ok", t("已重新运行"));
       return true;
     }
-    await api.workflowRun(id);
+    await api.workflowRun(id, opts.envOverrides);
     toast("ok", t("已启动"));
     return true;
   } catch (err) {

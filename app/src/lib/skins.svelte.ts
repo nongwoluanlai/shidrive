@@ -67,6 +67,32 @@ const colorVars = new Set(["--bg", "--bg-panel", "--bg-elev", "--bg-elev2", "--t
 const managed = new Set<string>();
 let generation = 0;
 
+/** 皮肤人物位置（左/右下角）与显示开关：人物立绘与全局助手共享，同步切换 */
+const CHAR_SIDE_KEY = "shidrive.ga.side";
+function readCharSide(): "left" | "right" {
+  try {
+    return localStorage.getItem(CHAR_SIDE_KEY) === "right" ? "right" : "left";
+  } catch {
+    return "left";
+  }
+}
+export const skinCharUi = $state({
+  side: readCharSide() as "left" | "right",
+  hidden: false,
+});
+export function setCharSide(side: "left" | "right") {
+  skinCharUi.side = side;
+  try {
+    localStorage.setItem(CHAR_SIDE_KEY, side);
+  } catch { /* ignore */ }
+}
+export function toggleCharSide() {
+  setCharSide(skinCharUi.side === "left" ? "right" : "left");
+}
+export function setCharHidden(hidden: boolean) {
+  skinCharUi.hidden = hidden;
+}
+
 /** Whole-skin opacity (0.3–1). Applied to every themed surface via body style. */
 export const skinOpacity = $state({ value: 1 });
 
@@ -158,6 +184,19 @@ export function activateSkin(id: string, onError: (message: string) => void): ()
     skinAssistant.id = id; skinAssistant.character = true;
   } else {
     void (async () => {
+      const localUrls: string[] = [];
+      const loadLocal = async (dir: string, file: string) => {
+        const u = await assetUrl(dir, file);
+        localUrls.push(u);
+        return u;
+      };
+      const revokeLocal = () => {
+        for (const url of localUrls.splice(0)) {
+          URL.revokeObjectURL(url);
+          const i = objectUrls.indexOf(url);
+          if (i >= 0) objectUrls.splice(i, 1);
+        }
+      };
       try {
         const manifest = (await listSkins()).find((s) => s.id === id);
         if (!manifest) throw new Error("Skin is no longer installed");
@@ -167,26 +206,21 @@ export function activateSkin(id: string, onError: (message: string) => void): ()
         const fx = manifest.globalFx === undefined ? null : sanitizeGlobalFx(manifest.globalFx);
         const tl = manifest.timeline && typeof manifest.timeline === "object" ? manifest.timeline : {};
         const [tlArt, tlMark] = await Promise.all([
-          typeof tl.art === "string" ? assetUrl(manifest.dir, tl.art).catch(() => "") : "",
-          typeof tl.mark === "string" ? assetUrl(manifest.dir, tl.mark).catch(() => "") : "",
+          typeof tl.art === "string" ? loadLocal(manifest.dir, tl.art).catch(() => "") : "",
+          typeof tl.mark === "string" ? loadLocal(manifest.dir, tl.mark).catch(() => "") : "",
         ]);
         const [background, character, sceneUrls] = await Promise.all([
-          manifest.background ? assetUrl(manifest.dir, manifest.background) : "",
-          manifest.character ? assetUrl(manifest.dir, manifest.character) : "",
+          manifest.background ? loadLocal(manifest.dir, manifest.background) : "",
+          manifest.character ? loadLocal(manifest.dir, manifest.character) : "",
           scene ? Promise.all([
-            assetUrl(manifest.dir, scene.body.src),
-            assetUrl(manifest.dir, scene.mask),
-            Promise.all(scene.layers.map((l) => assetUrl(manifest.dir, l.src))),
+            loadLocal(manifest.dir, scene.body.src),
+            loadLocal(manifest.dir, scene.mask),
+            Promise.all(scene.layers.map((l) => loadLocal(manifest.dir, l.src))),
           ]) : null,
         ]);
         if (version !== generation) {
           // a newer activation won: free the bitmaps we just created
-          for (const url of [tlArt, tlMark, background, character, ...(sceneUrls ? [sceneUrls[0], sceneUrls[1], ...sceneUrls[2]] : [])]) {
-            if (!url) continue;
-            URL.revokeObjectURL(url);
-            const i = objectUrls.indexOf(url);
-            if (i >= 0) objectUrls.splice(i, 1);
-          }
+          revokeLocal();
           return;
         }
         for (const [key, value] of Object.entries(manifest.vars ?? {})) {
@@ -218,6 +252,7 @@ export function activateSkin(id: string, onError: (message: string) => void): ()
         skinAssistant.id = id;
         document.body.dataset.skin = id;
       } catch (error) {
+        revokeLocal();
         if (version === generation) { clearSkin(); onError(String(error)); }
       }
     })();

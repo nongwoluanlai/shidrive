@@ -14,6 +14,8 @@ export interface ShidriveAgentConfig {
   desktop_tools: boolean;
   /** 模型支持读图 */
   vision: boolean;
+  /** 新建会话默认是否为询问模式（修改文件 / 执行命令前请求确认）；未设置 = 开启 */
+  ask_mode?: boolean;
 }
 export interface ShidriveAgentConfigView extends ShidriveAgentConfig {
   api_key_set: boolean;
@@ -35,6 +37,19 @@ export interface AgentEnvStatusItem {
   auto_env: Record<string, string>;
   /** 仅 DeepSeek：dsh 来源 */
   deepseek?: DeepseekSource | null;
+  /** 仅 Antigravity：agy-acp-proxy 代理包装器状态 */
+  agy_proxy?: { installed: boolean; wrapper_path: string; version: string } | null;
+}
+
+export interface AntigravityUsageResult {
+  ok: boolean;
+  exitCode?: number | null;
+  needLogin?: boolean;
+  parsed?: unknown;
+  rawText: string;
+  proxyUsed: string;
+  wrapperUsed: boolean;
+  fetchedAt: string;
 }
 
 export interface DeepseekSource {
@@ -267,6 +282,7 @@ export interface Workflow {
   steps: WorkflowStep[];
   edges: Edge[];
   env: Record<string, string>;
+  ui_html?: string;
   last_run_at: string | null;
   next_run_at: string | null;
   created_at: string;
@@ -287,6 +303,7 @@ export interface AgentLaunch {
   command: string;
   args: string[];
   env: Record<string, string>;
+  proxy?: string;
 }
 
 export interface ThemeConfig {
@@ -400,6 +417,7 @@ export interface ConfigOption {
 export interface SessionReadyInfo {
   title?: string | null;
   connectionId?: string;
+  adapterVersion?: string;
   agentType: AgentType;
   contextId: string;
   sessionId: string;
@@ -497,6 +515,8 @@ export interface AssistantConfig {
   pet_mode: boolean;
   /** 模型支持读图（OpenAI image_url base64） */
   vision: boolean;
+  /** 隐藏皮肤人物立绘（保留皮肤背景与配色，全局助手退回角落按钮） */
+  hide_skin_character: boolean;
 }
 export interface AssistantConfigView {
   config: AssistantConfig;

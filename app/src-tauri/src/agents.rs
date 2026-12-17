@@ -49,7 +49,14 @@ pub fn agent_specs() -> &'static [AgentSpec] {
         name: "Claude".into(),
         npm: Some("@agentclientprotocol/claude-agent-acp".into()),
         args: vec![],
-        help: "包装 Claude Code。需本机已安装 Claude Code CLI（claude 命令可用）并完成登录；未安装时 npm i -g @anthropic-ai/claude-code。".into(),
+        help: "包装 Claude Code。需本机已安装 Claude Code CLI（claude 命令可用）并完成登录；未安装时 npm i -g @anthropic-ai/claude-code。海外网络可在此展开配置「HTTP 代理」。".into(),
+    },
+    AgentSpec {
+        id: "antigravity".into(),
+        name: "Antigravity".into(),
+        npm: None,
+        args: vec!["acp".into()],
+        help: "Google Antigravity CLI（agy acp）。自动探测 %LOCALAPPDATA%\\agy\\bin\\agy.exe 与 PATH 中的 agy；也可在下方「命令」手动覆盖路径，或在「HTTP 代理」单独配置代理（自动排除 127.0.0.1 本机 MCP）。首次使用需先在终端运行 agy 完成登录。".into(),
     },
     AgentSpec {
         id: "cline".into(),
@@ -163,6 +170,13 @@ pub struct ShidriveAgentConfig {
     /// 模型支持读图；None = 是
     #[serde(default)]
     pub vision: Option<bool>,
+    /// 新会话默认是否为询问模式（修改文件 / 执行命令前请求确认）。
+    ///
+    /// 必须是 Option：`None` = 用户从没动过这个开关（存量配置反序列化后就是 None），
+    /// 此时保持升级前的行为——询问。只有用户明确把它关掉（`Some(false)`）才默认自动执行。
+    /// 如果用普通 bool + serde default，存量用户升级后会悄悄变成"自动执行、不再确认"。
+    #[serde(default)]
+    pub ask_mode: Option<bool>,
 }
 
 pub const SHIDRIVE_AGENT_KEY: &str = "shidrive_agent.config";
@@ -182,6 +196,7 @@ impl ShidriveAgentConfig {
         if let Some(t) = self.temperature { e.insert("SHIDRIVE_AGENT_TEMPERATURE".into(), t.to_string()); }
         e.insert("SHIDRIVE_AGENT_DESKTOP".into(), if self.desktop_tools { "1" } else { "0" }.into());
         e.insert("SHIDRIVE_AGENT_VISION".into(), if self.vision.unwrap_or(true) { "1" } else { "0" }.into());
+        e.insert("SHIDRIVE_AGENT_ASK_MODE".into(), if self.ask_mode.unwrap_or(false) { "1" } else { "0" }.into());
         e.insert("SHIDRIVE_HOST_PID".into(), std::process::id().to_string());
         e
     }
@@ -668,6 +683,24 @@ mod audit_tests {
         }
         assert!(install_flags(false, true).contains(&"--omit=optional"));
     }
+
+    /// 新建会话默认自动执行（ask_mode 未设置或 false → SHIDRIVE_AGENT_ASK_MODE=0）；
+    /// 用户显式勾选开启询问（Some(true)）才传 1。
+    #[test]
+    fn ask_mode_defaults_to_auto_unless_enabled() {
+        let stored = r#"{"base_url":"http://127.0.0.1:1/v1","model":"m","models":"","api_key":"k","desktop_tools":false}"#;
+        let cfg: ShidriveAgentConfig = serde_json::from_str(stored).expect("存量配置应能解析");
+        assert_eq!(cfg.ask_mode, None, "未设置过的开关应为 None");
+        assert_eq!(cfg.env()["SHIDRIVE_AGENT_ASK_MODE"], "0", "未设置 = 默认自动执行");
+
+        let mut explicit = cfg.clone();
+        explicit.ask_mode = Some(false);
+        assert_eq!(explicit.env()["SHIDRIVE_AGENT_ASK_MODE"], "0");
+
+        let mut on = cfg;
+        on.ask_mode = Some(true);
+        assert_eq!(on.env()["SHIDRIVE_AGENT_ASK_MODE"], "1", "显式勾选才默认询问");
+    }
 }
 
 /// 后台 npm 不弹控制台窗。
@@ -834,11 +867,13 @@ fn uninstall_package(tools: &Tools, npm_pkg: &str, proxy: Option<&str>) -> Resul
             .current_dir(&dir)
             .output()
             .map_err(|e| format!("npm 启动失败: {e}"))?;
-        // 双重保险：npm 失败时直接移除包目录（幂等）
+        // 双重保险：npm 卸载失败时直接移除包目录（幂等）
         if out.status.success() || !pkg_dir.exists() {
             if pkg_dir.exists() {
                 std::fs::remove_dir_all(&pkg_dir).ok();
             }
+            removed += 1;
+        } else if std::fs::remove_dir_all(&pkg_dir).is_ok() || !pkg_dir.exists() {
             removed += 1;
         } else {
             last_err = String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect();
@@ -875,6 +910,9 @@ pub struct AgentEnvStatus {
     /// 仅 DeepSeek：dsh 来源（手动 / Desktop 自动检测 / 独立包）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deepseek: Option<DeepseekSource>,
+    /// 仅 Antigravity：agy-acp-proxy 代理包装器安装状态
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_proxy: Option<crate::agy_proxy::AgyProxyStatus>,
 }
 
 /// 汇总所有 agent 的环境状态（设置页显示用）。
@@ -894,6 +932,7 @@ pub fn registry_status(db: &Arc<Db>, tools: &Tools) -> Vec<AgentEnvStatus> {
                 let mode = deepseek_mode_setting(db);
                 deepseek_source(&manual_launch.as_ref().map(|l| l.env.clone()).unwrap_or_default(), mode.as_deref())
             });
+            let manual = manual_launch.as_ref().map(|l| l.command.clone()).unwrap_or_default();
             let (adapter_ready, adapter_path) = if sp.id == "shidrive" {
                 // 内置：无需适配器，「就绪」= 已填写接口地址与模型
                 (shidrive_agent_config(db).configured(), String::new())
@@ -908,10 +947,19 @@ pub fn registry_status(db: &Arc<Db>, tools: &Tools) -> Vec<AgentEnvStatus> {
                     Some(p) => (true, p.to_string_lossy().to_string()),
                     None => (false, String::new()),
                 }
+            } else if sp.id == "antigravity" {
+                if !manual.trim().is_empty() {
+                    (true, manual.trim().to_string())
+                } else if let Some(p) = tools.antigravity_exe() {
+                    (true, p.to_string_lossy().to_string())
+                } else {
+                    (false, String::new())
+                }
+            } else if !manual.trim().is_empty() {
+                (true, manual.trim().to_string())
             } else {
                 (false, String::new())
             };
-            let manual = manual_launch.map(|l| l.command).unwrap_or_default();
             let mut auto_env = std::collections::BTreeMap::new();
             match sp.id.as_str() {
                 "codex" => {
@@ -950,6 +998,14 @@ pub fn registry_status(db: &Arc<Db>, tools: &Tools) -> Vec<AgentEnvStatus> {
                 }
                 _ => {}
             }
+            let agy_proxy = (sp.id == "antigravity").then(|| {
+                let agy_path = if !adapter_path.is_empty() {
+                    Some(PathBuf::from(&adapter_path))
+                } else {
+                    tools.antigravity_exe()
+                };
+                crate::agy_proxy::status(agy_path.as_deref())
+            });
             AgentEnvStatus {
                 id: sp.id.clone(),
                 name: sp.name.clone(),
@@ -964,7 +1020,9 @@ pub fn registry_status(db: &Arc<Db>, tools: &Tools) -> Vec<AgentEnvStatus> {
                 node_path: node.to_string_lossy().to_string(),
                 auto_env,
                 deepseek,
+                agy_proxy,
             }
         })
         .collect()
+
 }

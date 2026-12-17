@@ -178,7 +178,7 @@ precision mediump float;
 in vec2 vUv; uniform sampler2D uTex; uniform float uAlpha; out vec4 o;
 void main() { o = texture(uTex, vUv) * uAlpha; }`;
 
-interface Mesh { vao: WebGLVertexArrayObject; count: number }
+interface Mesh { vao: WebGLVertexArrayObject; vbo: WebGLBuffer; ibo: WebGLBuffer; count: number }
 interface GpuLayer { tex: WebGLTexture; mesh: Mesh; rect: Rect; bind: string; slide: Vec2 }
 interface Running {
   clip: SceneClip; t0: number; until: number; stopOn?: SkinEvent;
@@ -222,6 +222,7 @@ export class SceneRenderer {
   private rot = 0;
   private targetRot = 0;
   private raf = 0;
+  private wakeTimer: ReturnType<typeof setTimeout> | null = null;
   private lastFrame = 0;
   private lastTick = 0;
   private dirty = true;
@@ -229,13 +230,20 @@ export class SceneRenderer {
   private cssW = 1;
   private cssH = 1;
   private scale = 1;
+  private side: "left" | "right" = "left";
+  private originX = 6;
   private originY = 0;
+  private cachedRect: DOMRect | null = null;
   private hit: { w: number; h: number; a: Uint8ClampedArray } | null = null;
   private resize: ResizeObserver;
   private onPointer = (e: PointerEvent) => {
-    const r = this.canvas.getBoundingClientRect();
+    const r = this.cachedRect ?? this.canvas.getBoundingClientRect();
     const dx = (e.clientX - (r.left + r.width / 2)) / Math.max(400, innerWidth * 0.6);
-    this.targetRot = Math.max(-1, Math.min(1, dx)) * this.spec.idle.gazeMaxRot;
+    const next = Math.max(-1, Math.min(1, dx)) * this.spec.idle.gazeMaxRot;
+    if (Math.abs(next - this.targetRot) > 0.0005) {
+      this.targetRot = next;
+      this.ensureLoop();
+    }
   };
   private onDown = (e: PointerEvent) => {
     if (e.button !== 0 || (e.target instanceof Element && e.target.closest(INTERACTIVE))) return;
@@ -243,9 +251,13 @@ export class SceneRenderer {
     if (this.hitTest(e.clientX, e.clientY)) emitSkinEvent("character.click");
   };
   private onLost = (e: Event) => { e.preventDefault(); this.fail("WebGL context lost"); };
+  private onWinResize = () => { this.cachedRect = this.canvas.getBoundingClientRect(); };
+  private onVis = () => { if (!document.hidden) this.ensureLoop(); };
 
   constructor(private canvas: HTMLCanvasElement, private spec: SceneSpec, images: SceneImages,
-              private motion: () => MotionLevel, private onFail: (reason: string) => void) {
+              private motion: () => MotionLevel, private onFail: (reason: string) => void,
+              side: "left" | "right" = "left") {
+    this.side = side;
     const gl = canvas.getContext("webgl2", { premultipliedAlpha: true, alpha: true, antialias: false });
     if (!gl) throw new Error("WebGL2 unavailable");
     this.gl = gl;
@@ -261,18 +273,31 @@ export class SceneRenderer {
     canvas.addEventListener("webglcontextlost", this.onLost);
     addEventListener("pointermove", this.onPointer, { passive: true });
     addEventListener("pointerdown", this.onDown, { passive: true, capture: true });
+    addEventListener("resize", this.onWinResize, { passive: true });
+    document.addEventListener("visibilitychange", this.onVis);
     this.resize = new ResizeObserver(() => this.fit());
     this.resize.observe(canvas);
     this.fit();
-    this.raf = requestAnimationFrame(this.loop);
+    this.ensureLoop();
+  }
+
+  setSide(side: "left" | "right") {
+    if (this.side === side) return;
+    this.side = side;
+    const [W] = this.spec.body.size;
+    this.originX = this.side === "right" ? Math.max(6, this.cssW - W * this.scale - 6) : 6;
+    this.cachedRect = null;
+    this.dirty = true;
+    this.ensureLoop();
   }
 
   /** Is the (client) point over an opaque pixel of the character? */
   hitTest(clientX: number, clientY: number): boolean {
     if (!this.hit) return false;
     const r = this.canvas.getBoundingClientRect();
+    this.cachedRect = r;
     const [W, H] = this.spec.body.size;
-    const x = (clientX - r.left - 6) / this.scale, y = (clientY - r.top - this.originY) / this.scale;
+    const x = (clientX - r.left - this.originX) / this.scale, y = (clientY - r.top - this.originY) / this.scale;
     if (x < 0 || y < 0 || x >= W || y >= H) return false;
     const hx = Math.floor((x / W) * this.hit.w), hy = Math.floor((y / H) * this.hit.h);
     return this.hit.a[hy * this.hit.w + hx] > 96;
@@ -284,23 +309,42 @@ export class SceneRenderer {
     this.running = this.running.filter((r) => r.stopOn !== event);
     if (this.running.length !== before) this.dirty = true;
     const names = this.spec.on[event];
-    if (!names?.length) return;
+    if (!names?.length) {
+      if (this.dirty) this.ensureLoop();
+      return;
+    }
     this.start(names[Math.floor(Math.random() * names.length)], now);
     this.scheduleAction(now);
+    this.ensureLoop();
   }
 
-  invalidate() { this.dirty = true; }
+  invalidate() { this.dirty = true; this.ensureLoop(); }
+
+  private ensureLoop() {
+    if (this.disposed || this.raf) return;
+    if (this.wakeTimer) { clearTimeout(this.wakeTimer); this.wakeTimer = null; }
+    this.raf = requestAnimationFrame(this.loop);
+  }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    if (this.wakeTimer) { clearTimeout(this.wakeTimer); this.wakeTimer = null; }
     this.resize.disconnect();
     removeEventListener("pointermove", this.onPointer);
     removeEventListener("pointerdown", this.onDown, { capture: true });
+    removeEventListener("resize", this.onWinResize);
+    document.removeEventListener("visibilitychange", this.onVis);
     this.canvas.removeEventListener("webglcontextlost", this.onLost);
     const gl = this.gl;
-    for (const l of [this.body, ...this.layers]) gl.deleteTexture(l.tex);
+    for (const l of [this.body, ...this.layers]) {
+      gl.deleteTexture(l.tex);
+      gl.deleteBuffer(l.mesh.vbo);
+      gl.deleteBuffer(l.mesh.ibo);
+      gl.deleteVertexArray(l.mesh.vao);
+    }
     gl.deleteTexture(this.maskTex);
     gl.deleteProgram(this.prog);
     gl.getExtension("WEBGL_lose_context")?.loseContext();
@@ -347,10 +391,14 @@ export class SceneRenderer {
       return s;
     };
     const p = gl.createProgram()!;
-    gl.attachShader(p, shader(gl.VERTEX_SHADER, VS));
-    gl.attachShader(p, shader(gl.FRAGMENT_SHADER, FS));
+    const vs = shader(gl.VERTEX_SHADER, VS);
+    const fs = shader(gl.FRAGMENT_SHADER, FS);
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
     gl.bindAttribLocation(p, 0, "a");
     gl.linkProgram(p);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? "link error");
     this.prog = p;
     gl.useProgram(p);
@@ -367,15 +415,17 @@ export class SceneRenderer {
       idx.push(i, i + 1, j, i + 1, j + 1, j);
     }
     const vao = gl.createVertexArray()!;
+    const vbo = gl.createBuffer()!;
+    const ibo = gl.createBuffer()!;
     gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
     gl.bindVertexArray(null);
-    return { vao, count: idx.length };
+    return { vao, vbo, ibo, count: idx.length };
   }
 
   private texture(img: HTMLImageElement): WebGLTexture {
@@ -399,8 +449,11 @@ export class SceneRenderer {
     this.canvas.height = Math.round(this.cssH * dpr);
     const [W, H] = this.spec.body.size;
     this.scale = Math.min((this.cssH * 0.98) / H, (this.cssW * 0.95) / W);
+    this.originX = this.side === "right" ? Math.max(6, this.cssW - W * this.scale - 6) : 6;
     this.originY = this.cssH - H * this.scale;
+    this.cachedRect = this.canvas.getBoundingClientRect();
     this.dirty = true;
+    this.ensureLoop();
   }
 
   private scheduleBlink(now: number) {
@@ -465,9 +518,8 @@ export class SceneRenderer {
   }
 
   private loop = (now: number) => {
-    if (this.disposed) return;
-    this.raf = requestAnimationFrame(this.loop);
-    if (document.hidden) return;
+    this.raf = 0;
+    if (this.disposed || document.hidden) return;
     const level = this.motion();
     const wind = level === "full" ? this.spec.idle.wind * this.gust : 0;
     const breath = level === "full" ? this.spec.idle.breath : 0;
@@ -477,6 +529,19 @@ export class SceneRenderer {
       this.render(now, wind, breath);
       this.lastFrame = now;
       this.dirty = false;
+    }
+    if (continuous || active || this.dirty) {
+      this.raf = requestAnimationFrame(this.loop);
+    } else {
+      // 静态/lite 档完全静止时停掉 rAF，只在下次眨眼或待机动作前定时唤醒
+      const nextWake = Math.min(this.nextBlink, this.nextAction);
+      if (Number.isFinite(nextWake)) {
+        const delay = Math.max(60, Math.min(10_000, Math.round(nextWake - now)));
+        this.wakeTimer = setTimeout(() => {
+          this.wakeTimer = null;
+          this.ensureLoop();
+        }, delay);
+      }
     }
   };
 
@@ -492,7 +557,7 @@ export class SceneRenderer {
     gl.useProgram(this.prog);
     gl.uniform2f(u.uBody, W, H);
     gl.uniform2f(u.uCanvas, this.cssW, this.cssH);
-    gl.uniform2f(u.uOrigin, 6, this.originY);
+    gl.uniform2f(u.uOrigin, this.originX, this.originY);
     gl.uniform2f(u.uNeck, ...s.pivot.neck);
     gl.uniform2f(u.uChest, ...s.pivot.chest);
     gl.uniform1f(u.uScale, this.scale);

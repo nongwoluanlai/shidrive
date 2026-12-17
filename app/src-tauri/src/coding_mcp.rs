@@ -142,13 +142,13 @@ fn handle_conn(mut stream: TcpStream, cfg: &Cfg) -> std::io::Result<()> {
     let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or_default().to_string();
-    let mut method = String::new();
-    let mut path = String::new();
-    {
+    let (method, path) = {
         let mut it = request_line.split_whitespace();
-        method = it.next().unwrap_or_default().to_string();
-        path = it.next().unwrap_or_default().to_string();
-    }
+        (
+            it.next().unwrap_or_default().to_string(),
+            it.next().unwrap_or_default().to_string(),
+        )
+    };
     let mut content_length = 0usize;
     let mut authorization = String::new();
     let mut origin = String::new();
@@ -157,8 +157,8 @@ fn handle_conn(mut stream: TcpStream, cfg: &Cfg) -> std::io::Result<()> {
         let lower = line.to_ascii_lowercase();
         if let Some(v) = lower.strip_prefix("content-length:") {
             content_length = v.trim().parse().unwrap_or(0);
-        } else if let Some(v) = lower.strip_prefix("authorization:") {
-            authorization = line[15..].trim().to_string();
+        } else if lower.starts_with("authorization:") {
+            authorization = line["authorization:".len()..].trim().to_string();
         } else if lower.starts_with("origin:") {
             origin = line[7..].trim().to_string();
         } else if lower.starts_with("host:") {
@@ -1049,14 +1049,7 @@ pub(crate) fn run_exec(command: &str, dir: &Path, timeout: u64, max_chars: usize
     let status = wait_with_timeout(&mut child, timeout);
     let timed_out = status.is_none();
     if timed_out {
-        let mut killer = std::process::Command::new("taskkill");
-        killer.args(["/F", "/T", "/PID", &pid.to_string()]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            killer.creation_flags(0x0800_0000);
-        }
-        let _ = killer.output();
+        crate::child_job::kill_process_tree(pid);
         let _ = child.wait();
     }
     let (stdout_raw, stdout_dropped) = out_handle.join().unwrap_or((Vec::new(), 0));

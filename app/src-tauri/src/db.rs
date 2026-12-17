@@ -23,7 +23,8 @@ fn uuid() -> String {
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;").map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")
+            .map_err(|e| e.to_string())?;
         let db = Self { conn: Mutex::new(conn) };
         db.migrate()?;
         Ok(db)
@@ -58,6 +59,7 @@ impl Db {
             let _ = c.execute_batch("ALTER TABLE workflows ADD COLUMN env TEXT NOT NULL DEFAULT '{}'");
             let _ = c.execute_batch("ALTER TABLE workflows ADD COLUMN edges TEXT NOT NULL DEFAULT '[]'");
             let _ = c.execute_batch("ALTER TABLE workflows ADD COLUMN sort INTEGER NOT NULL DEFAULT 0");
+            let _ = c.execute_batch("ALTER TABLE workflows ADD COLUMN ui_html TEXT NOT NULL DEFAULT ''");
             let _ = c.execute_batch("ALTER TABLE agent_bindings ADD COLUMN status TEXT NOT NULL DEFAULT ''");
             let _ = c.execute_batch("ALTER TABLE agent_bindings ADD COLUMN model TEXT NOT NULL DEFAULT ''");
             // 外部编程接入（MCP）：项目级授权
@@ -78,6 +80,9 @@ impl Db {
             );
             let _ = c.execute_batch("CREATE INDEX IF NOT EXISTS idx_oauth_tokens_grant ON remote_oauth_tokens(grant_id)");
             let _ = c.execute_batch("CREATE INDEX IF NOT EXISTS idx_remote_grants_project ON remote_grants(project_id)");
+            let _ = c.execute_batch("CREATE INDEX IF NOT EXISTS idx_remote_grants_ctx ON remote_grants(context_id)");
+            let _ = c.execute_batch("CREATE INDEX IF NOT EXISTS idx_runs_wf_started ON workflow_runs(workflow_id, started_at DESC)");
+            let _ = c.execute_batch("CREATE INDEX IF NOT EXISTS idx_wf_sched ON workflows(enabled, trigger_type)");
 
             // 会话对话本地持久化：key=ctxId:agent，整份条目 JSON，开聊天页秒开不再等适配器全量重放
             let _ = c.execute_batch(
@@ -86,6 +91,7 @@ impl Db {
 
             // 全局助手：独立于项目的对话记录与长期记忆
             let _ = c.execute_batch(crate::assistant::TABLES_SQL);
+            let _ = c.execute_batch("CREATE INDEX IF NOT EXISTS idx_assistant_mem_pin ON assistant_memories(pinned, updated_at DESC)");
 
             // 内置「无项目」常驻
             c.execute(
@@ -142,6 +148,11 @@ impl Db {
                 ))?;
             }
             tx.execute_batch(CHILD_INDEXES)?;
+            // 清理历史并发提交留下的重复 (context_id, seq)，避免唯一索引失败导致每次启动重复重建回滚
+            tx.execute(
+                "DELETE FROM sc_commits WHERE rowid NOT IN (SELECT MAX(rowid) FROM sc_commits GROUP BY context_id, seq)",
+                [],
+            )?;
             tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_sc_ctx_seq ON sc_commits(context_id, seq)")?;
             let violations: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
             if violations > 0 {
@@ -390,7 +401,7 @@ impl Db {
 
     pub fn list_workflows(&self, project_id: &str) -> Result<Vec<Workflow>, String> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT id,project_id,name,description,enabled,trigger_type,schedule,steps,last_run_at,next_run_at,created_at,updated_at,env,edges FROM workflows WHERE project_id=?1 ORDER BY sort, created_at")?;
+            let mut st = c.prepare("SELECT id,project_id,name,description,enabled,trigger_type,schedule,steps,last_run_at,next_run_at,created_at,updated_at,env,edges,ui_html FROM workflows WHERE project_id=?1 ORDER BY sort, created_at")?;
             let rows = st.query_map(params![project_id], row_workflow)?.collect::<rusqlite::Result<Vec<Workflow>>>()?;
             Ok(rows)
         })
@@ -401,7 +412,7 @@ impl Db {
     pub fn scheduled_workflows(&self) -> Result<Vec<Workflow>, String> {
         self.with(|c| {
             let mut st = c.prepare(
-                "SELECT w.id,w.project_id,w.name,w.description,w.enabled,w.trigger_type,w.schedule,w.steps,w.last_run_at,w.next_run_at,w.created_at,w.updated_at,w.env,w.edges
+                "SELECT w.id,w.project_id,w.name,w.description,w.enabled,w.trigger_type,w.schedule,w.steps,w.last_run_at,w.next_run_at,w.created_at,w.updated_at,w.env,w.edges,w.ui_html
                  FROM workflows w JOIN projects p ON p.id = w.project_id
                  WHERE w.enabled=1 AND w.trigger_type='schedule'",
             )?;
@@ -414,6 +425,7 @@ impl Db {
         self.with(|c| get_workflow_tx(c, id))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_workflow(
         &self,
         project_id: &str,
@@ -425,6 +437,23 @@ impl Db {
         steps: &[WorkflowStep],
         env: &std::collections::BTreeMap<String, String>,
         edges: &[Edge],
+    ) -> Result<Workflow, String> {
+        self.create_workflow_with_ui(project_id, name, description, enabled, trigger_type, schedule, steps, env, edges, "")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_workflow_with_ui(
+        &self,
+        project_id: &str,
+        name: &str,
+        description: &str,
+        enabled: bool,
+        trigger_type: &str,
+        schedule: Option<&ScheduleConfig>,
+        steps: &[WorkflowStep],
+        env: &std::collections::BTreeMap<String, String>,
+        edges: &[Edge],
+        ui_html: &str,
     ) -> Result<Workflow, String> {
         let schedule = schedule.cloned().map(crate::schedule::normalize);
         let armed = trigger_type == "schedule" && enabled;
@@ -440,6 +469,7 @@ impl Db {
             steps: steps.to_vec(),
             env: env.clone(),
             edges: edges.to_vec(),
+            ui_html: ui_html.to_string(),
             last_run_at: None,
             next_run_at,
             created_at: now(),
@@ -459,9 +489,9 @@ impl Db {
         };
         self.with(|c| {
             c.execute(
-                "INSERT INTO workflows (id,project_id,name,description,enabled,trigger_type,schedule,steps,last_run_at,next_run_at,created_at,updated_at,env,edges)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-                params![w.id, w.project_id, w.name, w.description, w.enabled, w.trigger_type, schedule, steps, w.last_run_at, w.next_run_at, w.created_at, w.updated_at, env_json, edges_json],
+                "INSERT INTO workflows (id,project_id,name,description,enabled,trigger_type,schedule,steps,last_run_at,next_run_at,created_at,updated_at,env,edges,ui_html)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                params![w.id, w.project_id, w.name, w.description, w.enabled, w.trigger_type, schedule, steps, w.last_run_at, w.next_run_at, w.created_at, w.updated_at, env_json, edges_json, w.ui_html],
             )?;
             Ok(())
         })
@@ -500,8 +530,8 @@ impl Db {
             old.next_run_at.clone()
         };
         tx.execute(
-            "UPDATE workflows SET name=?2, description=?3, enabled=?4, trigger_type=?5, schedule=?6, steps=?7, next_run_at=?8, updated_at=?9, env=?10, edges=?11 WHERE id=?1",
-            params![w.id, w.name, w.description, w.enabled, w.trigger_type, schedule, steps, next_run_at, now(), env_json, edges_json],
+            "UPDATE workflows SET name=?2, description=?3, enabled=?4, trigger_type=?5, schedule=?6, steps=?7, next_run_at=?8, updated_at=?9, env=?10, edges=?11, ui_html=?12 WHERE id=?1",
+            params![w.id, w.name, w.description, w.enabled, w.trigger_type, schedule, steps, next_run_at, now(), env_json, edges_json, w.ui_html],
         )
         .map_err(|e| e.to_string())?;
         let stored = get_workflow_tx(&tx, &w.id).map_err(|e| e.to_string())?.ok_or("工作流不存在")?;
@@ -607,8 +637,15 @@ impl Db {
     }
 
     pub fn append_run_log(&self, id: &str, line: &str) -> Result<(), String> {
+        self.append_run_log_chunk(id, &format!("{line}\n"))
+    }
+
+    pub fn append_run_log_chunk(&self, id: &str, chunk: &str) -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
         self.with(|c| {
-            c.execute("UPDATE workflow_runs SET log = log || ?2 WHERE id=?1", params![id, format!("{line}\n")])?;
+            c.execute("UPDATE workflow_runs SET log = log || ?2 WHERE id=?1", params![id, chunk])?;
             Ok(())
         })
     }
@@ -912,18 +949,24 @@ impl Db {
         })
     }
 
-    /// Swap workflow sort order with its neighbour (dir: -1 up, +1 down).
+    /// Swap workflow sort order with its neighbour within the same project (dir: -1 up, +1 down).
     pub fn workflow_move(&self, id: &str, dir: i64) -> Result<(), String> {
-        let moved = self.with(|c| {
+        let found = self.with(|c| {
             let tx = c.unchecked_transaction()?;
+            let project_id: Option<String> = tx
+                .query_row("SELECT project_id FROM workflows WHERE id=?1", params![id], |r| r.get(0))
+                .optional()?;
+            let Some(project_id) = project_id else {
+                tx.commit()?;
+                return Ok(false);
+            };
             let rows: Vec<(String, i64)> = {
-                let mut st = tx.prepare("SELECT id, sort FROM workflows ORDER BY sort, created_at")?;
+                let mut st = tx.prepare("SELECT id, sort FROM workflows WHERE project_id=?1 ORDER BY sort, created_at")?;
                 let rows = st
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map(params![project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
-            let mut moved = false;
             if let Some(pos) = rows.iter().position(|(rid, _)| rid == id) {
                 let target = if dir < 0 { pos.checked_sub(1) } else { Some(pos + 1) };
                 if let Some(t) = target {
@@ -933,14 +976,13 @@ impl Db {
                         for (i, (rid, _)) in sorted.iter().enumerate() {
                             tx.execute("UPDATE workflows SET sort=?1 WHERE id=?2", params![i as i64, rid])?;
                         }
-                        moved = true;
                     }
                 }
             }
             tx.commit()?;
-            Ok(moved)
+            Ok(true)
         })?;
-        if !moved {
+        if !found {
             return Err("工作流不存在".into());
         }
         Ok(())
@@ -1115,7 +1157,7 @@ pub fn import_backup(&self, data: &serde_json::Value) -> Result<Vec<(String, usi
             for &col in *cols {
                 // Old backups predate these columns. Omit them so an update preserves
                 // the current value and an insert uses the schema default.
-                if *table == "workflows" && matches!(col, "env" | "edges" | "sort") && !row.contains_key(col) {
+                if *table == "workflows" && matches!(col, "env" | "edges" | "sort" | "ui_html") && !row.contains_key(col) {
                     continue;
                 }
                 let value = row.get(col).ok_or_else(|| format!("{location}.{col} is missing"))?;
@@ -1256,7 +1298,8 @@ const CHILD_TABLES: &[(&str, &str)] = &[
          updated_at TEXT NOT NULL,
          env TEXT NOT NULL DEFAULT '{}',
          edges TEXT NOT NULL DEFAULT '[]',
-         sort INTEGER NOT NULL DEFAULT 0",
+         sort INTEGER NOT NULL DEFAULT 0,
+         ui_html TEXT NOT NULL DEFAULT ''",
     ),
     (
         "workflow_runs",
@@ -1327,8 +1370,9 @@ fn delete_context_children(c: &Connection, context_id: &str) -> rusqlite::Result
     c.execute("DELETE FROM agent_bindings WHERE context_id=?1", params![context_id])?;
     c.execute("DELETE FROM chat_messages WHERE context_id=?1", params![context_id])?;
     c.execute("DELETE FROM sc_commits WHERE context_id=?1", params![context_id])?;
+    // Range predicate on primary key `key` avoids full-table scan (':' is ASCII 58, ';' is 59).
     c.execute(
-        "DELETE FROM chat_store WHERE substr(key, 1, length(?1) + 1) = ?1 || ':'",
+        "DELETE FROM chat_store WHERE key >= ?1 || ':' AND key < ?1 || ';'",
         params![context_id],
     )?;
     Ok(())
@@ -1344,7 +1388,7 @@ pub struct ProjectCleanup {
 }
 
 fn get_workflow_tx(c: &Connection, id: &str) -> rusqlite::Result<Option<Workflow>> {
-    let mut st = c.prepare("SELECT id,project_id,name,description,enabled,trigger_type,schedule,steps,last_run_at,next_run_at,created_at,updated_at,env,edges FROM workflows WHERE id=?1")?;
+    let mut st = c.prepare("SELECT id,project_id,name,description,enabled,trigger_type,schedule,steps,last_run_at,next_run_at,created_at,updated_at,env,edges,ui_html FROM workflows WHERE id=?1")?;
     st.query_row(params![id], row_workflow).optional()
 }
 
@@ -1424,7 +1468,12 @@ fn sc_snapshot_tx(c: &Connection, context_id: &str) -> rusqlite::Result<Option<S
 /// Replace every entry of one kind under a context (shared-context write-through).
 fn replace_entries_tx(c: &Connection, context_id: &str, kind: &str, entries: &[ScEntry]) -> rusqlite::Result<()> {
     let ts = now();
-    c.execute("DELETE FROM context_entries WHERE context_id=?1 AND kind=?2", params![context_id, kind])?;
+    if kind == "note" {
+        // sc_snapshot_tx merges "note" and "decision" into `notes`; clear both to prevent duplicating decisions on every MCP patch.
+        c.execute("DELETE FROM context_entries WHERE context_id=?1 AND kind IN ('note','decision')", params![context_id])?;
+    } else {
+        c.execute("DELETE FROM context_entries WHERE context_id=?1 AND kind=?2", params![context_id, kind])?;
+    }
     for e in entries {
         c.execute(
             "INSERT INTO context_entries (id,context_id,kind,content,status,sort,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,0,?6,?6)",
@@ -1521,10 +1570,11 @@ fn row_binding(r: &Row) -> rusqlite::Result<AgentBinding> {
 }
 
 fn row_workflow(r: &Row) -> rusqlite::Result<Workflow> {
-    let schedule: String = r.get(6)?;
+    let schedule: String = r.get::<_, Option<String>>(6)?.unwrap_or_default();
     let steps: String = r.get(7)?;
     let env: String = r.get::<_, Option<String>>(12)?.unwrap_or_else(|| "{}".into());
     let edges_raw: String = r.get::<_, Option<String>>(13)?.unwrap_or_else(|| "[]".into());
+    let ui_html: String = r.get::<_, Option<String>>(14)?.unwrap_or_default();
     Ok(Workflow {
         id: r.get(0)?,
         project_id: r.get(1)?,
@@ -1536,6 +1586,7 @@ fn row_workflow(r: &Row) -> rusqlite::Result<Workflow> {
         steps: serde_json::from_str(&steps).unwrap_or_default(),
         env: serde_json::from_str(&env).unwrap_or_default(),
         edges: serde_json::from_str(&edges_raw).unwrap_or_default(),
+        ui_html,
         last_run_at: r.get(8)?,
         next_run_at: r.get(9)?,
         created_at: r.get(10)?,
@@ -1589,7 +1640,7 @@ const BACKUP_TABLES: &[(&str, &[&str])] = &[
         "workflows",
         &[
             "id", "project_id", "name", "description", "enabled", "trigger_type", "schedule",
-            "steps", "last_run_at", "next_run_at", "created_at", "updated_at", "env", "edges", "sort",
+            "steps", "last_run_at", "next_run_at", "created_at", "updated_at", "env", "edges", "sort", "ui_html",
         ],
     ),
 ];
@@ -2024,6 +2075,37 @@ mod tests {
         fresh.with(|c| c.execute("DELETE FROM workflows", [])).unwrap();
         fresh.import_backup(&backup).unwrap();
         assert_eq!(fresh.export_backup().unwrap()["workflows"][0]["env"], "{}");
+    }
+
+    #[test]
+    fn workflow_ui_html_roundtrip_and_legacy_backup_compat() {
+        let db = fixture_db();
+        let p = db.create_project("ui-proj", "", "").unwrap();
+        let mut w = db
+            .create_workflow_with_ui(
+                &p.id,
+                "mini-tool",
+                "desc",
+                true,
+                "manual",
+                None,
+                &[WorkflowStep::Start { name: String::new(), x: 0.0, y: 0.0 }],
+                &std::collections::BTreeMap::new(),
+                &[],
+                "<div class='card'>Hello</div>",
+            )
+            .unwrap();
+        assert_eq!(db.get_workflow(&w.id).unwrap().unwrap().ui_html, "<div class='card'>Hello</div>");
+        w.ui_html = "<div class='card'>Updated</div>".into();
+        let updated = db.update_workflow(&w).unwrap();
+        assert_eq!(updated.ui_html, "<div class='card'>Updated</div>");
+
+        let mut backup = db.export_backup().unwrap();
+        assert_eq!(backup["workflows"][0]["ui_html"], "<div class='card'>Updated</div>");
+        // Simulate importing a legacy backup that lacks ui_html
+        backup["workflows"][0].as_object_mut().unwrap().remove("ui_html");
+        db.import_backup(&backup).unwrap();
+        assert_eq!(db.get_workflow(&w.id).unwrap().unwrap().ui_html, "<div class='card'>Updated</div>");
     }
 
     #[test]
